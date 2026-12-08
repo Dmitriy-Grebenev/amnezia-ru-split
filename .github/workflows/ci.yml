@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Syntax check
+        run: bash -n install.sh scripts/amnezia-ru-direct.sh tools/update-ru-cidrs.sh
+
+      - name: ShellCheck
+        run: shellcheck -S warning install.sh scripts/amnezia-ru-direct.sh tools/update-ru-cidrs.sh
+
+      - name: Validate the CIDR list
+        run: |
+          python3 - <<'PY'
+          import ipaddress, sys
+          path = 'data/ru_cidrs.txt'
+          n = 0
+          with open(path, encoding='utf-8') as f:
+              for i, line in enumerate(f, 1):
+                  s = line.strip()
+                  if not s:
+                      continue
+                  try:
+                      net = ipaddress.ip_network(s, strict=False)
+                  except ValueError as e:
+                      sys.exit(f'line {i}: {s}: {e}')
+                  if net.version != 4:
+                      sys.exit(f'line {i}: not IPv4: {s}')
+                  n += 1
+          if n < 1000:
+              sys.exit(f'too few CIDRs: {n}')
+          print(f'OK: {n} IPv4 CIDRs')
+          PY
+
+      - name: Installer dry-run
+        run: ./install.sh --dry-run

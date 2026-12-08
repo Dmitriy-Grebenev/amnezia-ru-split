@@ -1,0 +1,7 @@
+[Unit]
+Description=Direct routes for Russian IPs when Amnezia VPN is up
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/amnezia-ru-direct.sh

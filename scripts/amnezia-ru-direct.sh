@@ -1,0 +1,42 @@
+#!/bin/bash
+# Keep Russian IPv4 subnets outside the AmneziaWG VPN.
+#
+# Installed as /usr/local/bin/amnezia-ru-direct.sh and run periodically by
+# amnezia-ru-direct.timer. Idempotent: exits quickly when everything is done.
+set -u
+
+# ---- 1) direct routes for RU subnets ----
+# The VPN installs 0.0.0.0/1 + 128.0.0.0/1 via amn0. More specific routes via the
+# physical gateway take precedence and keep RU traffic outside the tunnel.
+if [ -d /sys/class/net/amn0 ]; then
+    read -r GW DEV <<<"$(ip route show default 2>/dev/null | awk '/via/ {print $3, $5; exit}')"
+    if [ -n "${GW:-}" ] && [ -n "${DEV:-}" ]; then
+        if ! ip route get 103.58.41.1 2>/dev/null | grep -q "via $GW"; then
+            if [ -r /etc/amnezia-ru-cidrs.txt ]; then
+                awk -v gw="$GW" -v dev="$DEV" \
+                    '{print "route replace " $1 " via " gw " dev " dev}' \
+                    /etc/amnezia-ru-cidrs.txt | ip -force -batch - >/dev/null 2>&1
+            fi
+        fi
+    fi
+fi
+
+# ---- 2) allow those subnets through Amnezia's kill-switch firewall ----
+# Amnezia's split tunneling may leave allowNets nearly empty and then blockAll
+# rejects direct traffic. Add an nft set + accept rule into the allowNets chain.
+if command -v nft >/dev/null 2>&1; then
+    CHAIN="$(nft list table ip filter 2>/dev/null \
+        | sed -n 's/.*chain \(amnvpn\.110\.allowNets\).*/\1/p' | head -n1)"
+    if [ -z "${CHAIN:-}" ]; then
+        CHAIN="$(nft list table ip filter 2>/dev/null \
+            | sed -n 's/.*chain \(.*allowNets\).*/\1/p' | grep -v '\.a\.' | head -n1)"
+    fi
+    if [ -n "${CHAIN:-}" ]; then
+        if ! nft get element ip filter ru_direct '{ 2.56.24.0/22 }' >/dev/null 2>&1; then
+            [ -r /etc/amnezia-ru-direct.nft ] && nft -exist -f /etc/amnezia-ru-direct.nft >/dev/null 2>&1
+        fi
+        if ! nft list chain ip filter "$CHAIN" 2>/dev/null | grep -q 'ru_direct'; then
+            nft insert rule ip filter "$CHAIN" ip daddr @ru_direct accept >/dev/null 2>&1
+        fi
+    fi
+fi

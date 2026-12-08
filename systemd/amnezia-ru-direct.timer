@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically apply direct routes for Russian IPs
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=15
+Unit=amnezia-ru-direct.service
+
+[Install]
+WantedBy=timers.target
