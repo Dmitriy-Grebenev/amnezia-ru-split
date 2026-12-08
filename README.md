@@ -1,5 +1,8 @@
 # amnezia-ru-split
 
+[![CI](https://github.com/Dmitriy-Grebenev/amnezia-ru-split/actions/workflows/ci.yml/badge.svg)](https://github.com/Dmitriy-Grebenev/amnezia-ru-split/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **Russian IPv4 subnets bypass your AmneziaWG VPN on Linux — everything else
 goes through the VPN.** No more routing Russian sites through a foreign server.
 

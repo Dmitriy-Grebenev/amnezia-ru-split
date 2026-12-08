@@ -1,5 +1,8 @@
 # amnezia-ru-split
 
+[![CI](https://github.com/Dmitriy-Grebenev/amnezia-ru-split/actions/workflows/ci.yml/badge.svg)](https://github.com/Dmitriy-Grebenev/amnezia-ru-split/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **Российские IPv4-подсети идут напрямую, минуя AmneziaWG VPN на Linux.**
 Остальной трафик — через VPN.
 
