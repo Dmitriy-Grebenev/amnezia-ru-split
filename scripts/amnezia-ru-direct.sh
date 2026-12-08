@@ -29,7 +29,12 @@ if command -v nft >/dev/null 2>&1; then
         | sed -n 's/.*chain \(amnvpn\.110\.allowNets\).*/\1/p' | head -n1)"
     if [ -z "${CHAIN:-}" ]; then
         CHAIN="$(nft list table ip filter 2>/dev/null \
-            | sed -n 's/.*chain \(.*allowNets\).*/\1/p' | grep -v '\.a\.' | head -n1)"
+            | sed -n 's/.*chain \(.*allowNets\).*/\1/p' | head -n1)"
+    fi
+    if [ -z "${CHAIN:-}" ]; then
+        if nft list chain ip filter amnvpn.anchors >/dev/null 2>&1; then
+            CHAIN=amnvpn.anchors
+        fi
     fi
     if [ -n "${CHAIN:-}" ]; then
         if ! nft get element ip filter ru_direct '{ 2.56.24.0/22 }' >/dev/null 2>&1; then
@@ -56,3 +61,5 @@ if [ -d /sys/class/net/amn0 ] && [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.c
         fi
     fi
 fi
+
+exit 0
