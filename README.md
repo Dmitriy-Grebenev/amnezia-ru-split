@@ -52,7 +52,7 @@ by this installer as-is.
 ## Install
 
 ```bash
-git clone https://github.com/<you>/amnezia-ru-split.git
+git clone https://github.com/Dmitriy-Grebenev/amnezia-ru-split.git
 cd amnezia-ru-split
 sudo ./install.sh
 ```
