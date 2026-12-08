@@ -42,6 +42,10 @@ It does **not** touch your Amnezia config or VPN keys.
    chain, so the kill-switch does not drop direct traffic.
 3. `amnezia-ru-direct.timer` runs the helper every 15 seconds and re-applies
    both after a reconnect or reboot. It exits immediately when all is in place.
+4. If Amnezia's DNS manager is unavailable and DNS is broken (its kill-switch
+   allows only the VPN DNS), the helper points `/etc/resolv.conf` at
+   `1.1.1.1`/`1.0.0.1`. A backup is kept as
+   `/etc/resolv.conf.amnezia-ru-split.bak`.
 
 ## Requirements
 
@@ -97,6 +101,8 @@ Kernel routes already added disappear after a reconnect/reboot.
   If a future Amnezia version renames it, routes keep working but direct traffic
   may be blocked again — update the chain pattern in
   `scripts/amnezia-ru-direct.sh`.
+- If Amnezia cannot configure DNS (e.g. `systemd-resolved` is not running), the
+  helper may rewrite `/etc/resolv.conf` to `1.1.1.1`/`1.0.0.1`. A backup is kept.
 - The subnet list covers **IPv4** only.
 
 ## Contributing

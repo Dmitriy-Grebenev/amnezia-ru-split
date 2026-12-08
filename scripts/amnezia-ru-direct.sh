@@ -40,3 +40,19 @@ if command -v nft >/dev/null 2>&1; then
         fi
     fi
 fi
+
+# ---- 3) DNS fallback ----
+# Amnezia may fail to configure DNS ("No suitable DNS manager found") when
+# systemd-resolved is not running. Its kill-switch then blocks DNS to the LAN
+# router / public resolvers and allows only the VPN DNS (1.1.1.1 / 1.0.0.1).
+# If DNS is broken and /etc/resolv.conf is a plain file, point it at the VPN DNS.
+if [ -d /sys/class/net/amn0 ] && [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+    if ! timeout 3 getent hosts example.com >/dev/null 2>&1; then
+        if ! grep -q '^nameserver 1\.1\.1\.1' /etc/resolv.conf 2>/dev/null; then
+            if [ ! -f /etc/resolv.conf.amnezia-ru-split.bak ]; then
+                cp -a /etc/resolv.conf /etc/resolv.conf.amnezia-ru-split.bak 2>/dev/null || true
+            fi
+            printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\n' > /etc/resolv.conf
+        fi
+    fi
+fi

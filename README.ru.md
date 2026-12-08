@@ -42,6 +42,10 @@ LinuxRouteMonitor : No default gateway available, skipping exclusion route
    чтобы kill-switch не резал прямой трафик.
 3. Таймер `amnezia-ru-direct.timer` раз в 15 секунд переприменяет оба пункта
    после переподключения или перезагрузки. Если всё уже на месте — сразу выходит.
+4. Если DNS-менеджер Amnezia недоступен и DNS сломан (kill-switch пропускает
+   только DNS VPN), helper прописывает в `/etc/resolv.conf` серверы
+   `1.1.1.1`/`1.0.0.1`. Бэкап сохраняется в
+   `/etc/resolv.conf.amnezia-ru-split.bak`.
 
 ## Требования
 
@@ -98,6 +102,8 @@ sudo ./install.sh --uninstall
   версия Amnezia переименует её, маршруты продолжат работать, но прямой трафик
   снова может блокироваться — тогда обнови шаблон имени в
   `scripts/amnezia-ru-direct.sh`.
+- Если Amnezia не может настроить DNS (например, не запущен `systemd-resolved`),
+  helper может переписать `/etc/resolv.conf` на `1.1.1.1`/`1.0.0.1`. Бэкап сохраняется.
 - Список подсетей — только **IPv4**.
 
 ## Участие
