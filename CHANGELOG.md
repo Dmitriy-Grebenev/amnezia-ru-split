@@ -19,6 +19,15 @@
   tests using `203.0.113.0/24`.
 - Windows watcher performance: native route-table snapshots, a cached CIDR list
   and a CIM-free fast path (no `Get-NetIPConfiguration` on every tick).
+- Windows GUI: one window, a single apply/cleanup toggle button, live progress
+  log, background execution and a Start Menu shortcut.
+- Windows: the CIDR list is written into AmneziaVPN's split-tunneling settings
+  (visible in its UI) while Amnezia's own toggle is kept off, because applying
+  thousands of entries there freezes the client. Previous settings are backed up
+  and restored on uninstall.
+- Linux GUI: `amnezia-ru-split-gui` (Tkinter, one toggle button and live log)
+  installed with a desktop entry; privileged actions use `pkexec`.
+- Linux helper: `--cleanup` mode and an applied marker used by the GUI.
 - CI: PowerShell parser check and Windows unit tests.
 
 ## 0.1.0 — 2026-12-08

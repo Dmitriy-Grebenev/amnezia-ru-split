@@ -88,8 +88,58 @@ powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 ```
 
 The installer copies the scripts to Program Files, stores the list and state in
-ProgramData, registers the `AmneziaRuSplit` scheduled task (SYSTEM, at startup)
-and applies the split. Full details: [`windows/README.md`](windows/README.md).
+ProgramData, registers the `AmneziaRuSplit` scheduled task (SYSTEM, at startup),
+copies the GUI and creates a Start Menu shortcut.
+
+## Typical usage
+
+For an end user it is four steps, and only the first two are needed every time:
+
+1. Install the project once (see above).
+2. Open AmneziaVPN and connect to a server.
+3. Wait about 15 seconds — the background task adds the routes and WFP permits
+   automatically. Russian sites now go directly, everything else through VPN.
+4. Nothing else is required. The GUI (below) is optional: it shows the current
+   state and can toggle the split manually.
+
+Do **not** enable AmneziaVPN's own split-tunneling toggle: the addresses are
+listed there for visibility, but Amnezia cannot apply thousands of exclusions
+without freezing. Our task enforces them instead.
+
+### Windows GUI
+
+Open **Amnezia RU Split** from the Start Menu (or run
+`%ProgramFiles%\amnezia-ru-split\AmneziaRuSplit.GUI.cmd`). The window shows the
+current VPN, route and WFP-filter status and has a single toggle button:
+
+- **Включить разделение** — apply the routes, WFP permits and DNS fallback;
+- **Отключить разделение** — remove everything the tool added.
+
+The GUI asks for Administrator (UAC) on start, runs all work in the background
+and streams progress into the log pane. Closing the window only stops the GUI:
+the scheduled task keeps the split applied.
+
+The same installer also copies the CIDR list into AmneziaVPN's split-tunneling
+settings, so the addresses are **visible** in Amnezia under *Settings → Split
+tunneling*. Amnezia's own toggle is deliberately left **off** (it cannot handle
+thousands of exclusions without freezing); routing and the kill-switch bypass
+are done by our task. Previous Amnezia settings are backed up and restored on
+uninstall.
+
+### Linux GUI
+
+`sudo ./install.sh` also installs `amnezia-ru-split-gui` to `/usr/local/bin`
+and adds **Amnezia RU Split** to the application menu. It is a small Tkinter
+window with one toggle button and a live log; privileged actions are executed
+through `pkexec`.
+
+```bash
+amnezia-ru-split-gui
+```
+
+GUI dependencies: `python3` with `tkinter` (`sudo pacman -S tk` on
+Arch/Manjaro, `sudo apt install python3-tk` on Debian/Ubuntu) and Polkit
+(`pkexec`). The systemd timer works without the GUI.
 
 ### Verify
 

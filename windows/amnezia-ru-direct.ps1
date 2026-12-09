@@ -42,6 +42,9 @@
 
 .PARAMETER SkipFirewall
     Do not install WFP filters.
+
+.PARAMETER SkipAmneziaSync
+    Do not write the addresses into AmneziaVPN's split-tunneling settings.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Once')]
 param(
@@ -54,7 +57,8 @@ param(
     [ValidateRange(1, 3600)][int]$IntervalSeconds = 15,
     [switch]$Force,
     [switch]$SkipDns,
-    [switch]$SkipFirewall
+    [switch]$SkipFirewall,
+    [switch]$SkipAmneziaSync
 )
 
 $ErrorActionPreference = 'Stop'
@@ -121,23 +125,29 @@ switch ($PSCmdlet.ParameterSetName) {
         exit 0
     }
     'Cleanup' {
-        $result = Invoke-RuSplitCleanup -StateFile $StateFile -LogFile $LogFile
+        $result = Invoke-RuSplitCleanup -StateFile $StateFile -LogFile $LogFile -RestoreAmnezia
         Write-Host ("Cleanup complete (changed: {0})." -f $result.Changed)
         exit 0
     }
     'Watch' {
         Watch-RuSplit -CidrFile $CidrFile -StateFile $StateFile -LogFile $LogFile `
-            -IntervalSeconds $IntervalSeconds -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall
+            -IntervalSeconds $IntervalSeconds -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall -SkipAmneziaSync:$SkipAmneziaSync
         exit 0
     }
     default {
         $result = Invoke-RuSplitOnce -CidrFile $CidrFile -StateFile $StateFile -LogFile $LogFile `
-            -Force:$Force -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall
+            -Force:$Force -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall -SkipAmneziaSync:$SkipAmneziaSync
         if ($result.Reason -eq 'applied') {
             Write-Host ("Applied {0} routes ({1} merged ranges, {2} WFP filters) via {3}." -f `
                 $result.Routes, $result.Ranges, $result.Filters, $result.Gateway)
             if ($result.RouteAdded -gt 0 -or $result.RouteRemoved -gt 0) {
                 Write-Host ("Routes: {0} added, {1} removed." -f $result.RouteAdded, $result.RouteRemoved)
+            }
+            if ($result.AmneziaCount -gt 0) {
+                Write-Host ("AmneziaVPN split tunneling: {0} addresses{1}." -f $result.AmneziaCount, $(if ($result.AmneziaSynced) { ' written' } else { ' (already present)' }))
+                if ($result.AmneziaRunning) {
+                    Write-Host 'Restart AmneziaVPN to see the addresses in its split-tunneling settings.'
+                }
             }
         } elseif ($result.Reason -eq 'vpn-down') {
             Write-Host 'AmneziaWG is not connected; nothing to do.'

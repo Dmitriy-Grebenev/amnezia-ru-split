@@ -19,6 +19,9 @@ jobs:
       - name: ShellCheck
         run: shellcheck -S warning install.sh scripts/amnezia-ru-direct.sh tools/update-ru-cidrs.sh
 
+      - name: Python syntax (Linux GUI)
+        run: python3 -c 'compile(open("scripts/amnezia-ru-split-gui.py", encoding="utf-8").read(), "scripts/amnezia-ru-split-gui.py", "exec")'
+
       - name: Validate the CIDR list
         run: |
           python3 - <<'PY'
@@ -57,6 +60,7 @@ jobs:
             'windows/AmneziaRuSplit.psm1',
             'windows/amnezia-ru-direct.ps1',
             'windows/install.ps1',
+            'windows/AmneziaRuSplit.GUI.ps1',
             'windows/tests/Run-Tests.ps1'
           )
           $failed = $false

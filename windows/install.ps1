@@ -30,6 +30,9 @@
 .PARAMETER SkipFirewall
     Do not install WFP filters (routes only).
 
+.PARAMETER SkipAmneziaSync
+    Do not write the CIDR list into AmneziaVPN's split-tunneling settings.
+
 .PARAMETER IntervalSeconds
     Watcher poll interval in seconds (default 15).
 
@@ -50,6 +53,7 @@ param(
     [switch]$Force,
     [switch]$SkipDns,
     [switch]$SkipFirewall,
+    [switch]$SkipAmneziaSync,
     [ValidateRange(1, 3600)][int]$IntervalSeconds = 15
 )
 
@@ -64,6 +68,9 @@ $StateFile = Join-Path $DataDir 'state.json'
 $LogFile = Join-Path $DataDir 'amnezia-ru-direct.log'
 $ModuleName = 'AmneziaRuSplit.psm1'
 $HelperName = 'amnezia-ru-direct.ps1'
+$GuiName = 'AmneziaRuSplit.GUI.ps1'
+$CmdName = 'AmneziaRuSplit.GUI.cmd'
+$ShortcutName = 'Amnezia RU Split.lnk'
 $SourceData = Join-Path (Split-Path -Parent $PSScriptRoot) 'data\ru_cidrs.txt'
 
 function Test-Administrator {
@@ -104,10 +111,12 @@ function Get-CidrList {
 function Register-SplitTask {
     param(
         [string]$HelperPath,
-        [int]$Interval
+        [int]$Interval,
+        [switch]$SkipAmneziaSync
     )
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Watch -IntervalSeconds {1}' -f $HelperPath, $Interval
+    if ($SkipAmneziaSync) { $arguments += ' -SkipAmneziaSync' }
     $action = New-ScheduledTaskAction -Execute $psExe -Argument $arguments -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -116,6 +125,31 @@ function Register-SplitTask {
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
         -Principal $principal -Description 'Keep Russian IPv4 subnets outside the AmneziaWG VPN.' -Force | Out-Null
+}
+
+function Install-StartMenuShortcut {
+    param([string]$GuiPath)
+    $shortcutDir = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
+    if (-not (Test-Path -LiteralPath $shortcutDir)) { return $null }
+    try {
+        $link = Join-Path $shortcutDir $ShortcutName
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($link)
+        $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $GuiPath
+        $shortcut.WorkingDirectory = $InstallDir
+        $amnezia = Join-Path $env:ProgramFiles 'AmneziaVPN\AmneziaVPN.exe'
+        if (Test-Path -LiteralPath $amnezia) {
+            $shortcut.IconLocation = "$amnezia,0"
+        } else {
+            $shortcut.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
+        }
+        $shortcut.Description = 'Amnezia RU Split - Russian IPv4 bypass'
+        $shortcut.Save()
+        return $link
+    } catch {
+        return $null
+    }
 }
 
 function Import-SplitModule {
@@ -154,7 +188,9 @@ function Invoke-Verify {
     $taskInfo = if ($task) { Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue } else { $null }
 
     $ok = $true
+    $guiPath = Join-Path $InstallDir $GuiName
     Write-Host ("module:          {0}" -f $modulePath)
+    Write-Host ("GUI:             {0}" -f $(if (Test-Path -LiteralPath $guiPath) { $guiPath } else { 'missing' }))
     Write-Host ("CIDR list:       {0} ({1} entries)" -f $(if (Test-Path -LiteralPath $DataFile) { $DataFile } else { 'missing' }), $cidrs.Count)
     Write-Host ("scheduled task:  {0}" -f $(if ($task) { "registered ({0})" -f $task.State } else { 'missing' }))
     if ($taskInfo) {
@@ -164,8 +200,14 @@ function Invoke-Verify {
     Write-Host ("routes present:  {0} / {1}" -f $routes, $cidrs.Count)
     Write-Host ("WFP filters:     {0} (marker {1})" -f $status.FirewallFilters, $(if ($status.FirewallMarker) { 'yes' } else { 'no' }))
     Write-Host ("DNS works:       {0}" -f $(if ($status.DnsWorks) { 'yes' } else { 'no' }))
+    if ($status.State -and $status.State.AmneziaSync) {
+        Write-Host ("AmneziaVPN list: {0} addresses (split tunneling)" -f $status.State.AmneziaSync.Count)
+    } else {
+        Write-Host 'AmneziaVPN list: not synced'
+    }
 
     if (-not (Test-Path -LiteralPath $DataFile)) { $ok = $false }
+    if (-not (Test-Path -LiteralPath $guiPath)) { $ok = $false }
     if (-not $task) { $ok = $false }
     if ($cidrs.Count -lt 1000) { $ok = $false }
 
@@ -209,13 +251,15 @@ if ($Uninstall) {
     Write-Step 'Removing routes, WFP filters and DNS override'
     try {
         [void](Import-SplitModule)
-        $result = Invoke-RuSplitCleanup -StateFile $StateFile -LogFile $LogFile
+        $result = Invoke-RuSplitCleanup -StateFile $StateFile -LogFile $LogFile -RestoreAmnezia
         Write-Host ("cleanup changed: {0}" -f $result.Changed)
     } catch {
         Write-Warning "Cleanup failed: $($_.Exception.Message)"
     }
 
     Write-Step 'Removing installed files'
+    $shortcut = Join-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs') $ShortcutName
+    Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -242,9 +286,19 @@ if ($DryRun) {
     }
     Write-Step "would install: $InstallDir\$ModuleName"
     Write-Step "would install: $InstallDir\$HelperName"
+    Write-Step "would install: $InstallDir\$GuiName"
+    Write-Step "would install: $InstallDir\$CmdName"
+    Write-Step "would create shortcut: $ShortcutName"
     Write-Step "would write:   $DataFile"
     Write-Step "would register scheduled task '$TaskName' (SYSTEM, at startup)"
     Write-Step ("would run:     $HelperName -Watch -IntervalSeconds {0}" -f $IntervalSeconds)
+    if (-not $SkipAmneziaSync) {
+        if ($null -ne $cidrs) {
+            Write-Step ("would write {0} addresses into AmneziaVPN split-tunneling settings" -f @($cidrs).Count)
+        } else {
+            Write-Step 'would write the downloaded addresses into AmneziaVPN split-tunneling settings'
+        }
+    }
     Write-Step 'would apply routes, WFP permits and DNS fallback now'
     exit 0
 }
@@ -274,20 +328,37 @@ Write-Step 'Installing module, helper and CIDR list'
 Copy-Item -LiteralPath $sourceModule -Destination (Join-Path $InstallDir $ModuleName) -Force
 Copy-Item -LiteralPath $sourceHelper -Destination (Join-Path $InstallDir $HelperName) -Force
 
+$sourceGui = Join-Path $PSScriptRoot $GuiName
+$sourceCmd = Join-Path $PSScriptRoot $CmdName
+if (Test-Path -LiteralPath $sourceGui) {
+    Copy-Item -LiteralPath $sourceGui -Destination (Join-Path $InstallDir $GuiName) -Force
+    if (Test-Path -LiteralPath $sourceCmd) {
+        Copy-Item -LiteralPath $sourceCmd -Destination (Join-Path $InstallDir $CmdName) -Force
+    }
+    $shortcut = Install-StartMenuShortcut -GuiPath (Join-Path $InstallDir $GuiName)
+    if ($shortcut) { Write-Host "Start Menu shortcut: $shortcut" }
+}
+
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllLines($DataFile, [string[]]$cidrs, $utf8)
 
 Write-Step ("Registering scheduled task '{0}'" -f $TaskName)
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-Register-SplitTask -HelperPath (Join-Path $InstallDir $HelperName) -Interval $IntervalSeconds
+Register-SplitTask -HelperPath (Join-Path $InstallDir $HelperName) -Interval $IntervalSeconds -SkipAmneziaSync:$SkipAmneziaSync
 
 Write-Step 'Applying the split now'
 Import-Module $sourceModule -Force
 $result = Invoke-RuSplitOnce -CidrFile $DataFile -StateFile $StateFile -LogFile $LogFile `
-    -Force:$Force -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall
+    -Force:$Force -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall -SkipAmneziaSync:$SkipAmneziaSync
 if ($result.Reason -eq 'applied') {
     Write-Host ("Routes: {0} added, {1} removed, {2} already present." -f $result.RouteAdded, $result.RouteRemoved, $result.RoutePresent)
     Write-Host ("WFP filters: {0} ({1} merged ranges)." -f $result.Filters, $result.Ranges)
+    if ($result.AmneziaCount -gt 0) {
+        Write-Host ("AmneziaVPN split tunneling: {0} addresses{1}." -f $result.AmneziaCount, $(if ($result.AmneziaSynced) { ' written' } else { ' (already present)' }))
+        if ($result.AmneziaRunning) {
+            Write-Host 'Restart AmneziaVPN to see the addresses in its split-tunneling settings.'
+        }
+    }
 } elseif ($result.Reason -eq 'vpn-down') {
     Write-Host 'AmneziaWG is not connected right now; the watcher will apply the split when it reconnects.'
 } elseif ($result.Reason -eq 'no-gateway') {

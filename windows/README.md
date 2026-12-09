@@ -23,11 +23,12 @@ powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 
 Run it from an **elevated** PowerShell. The installer:
 
-1. copies `AmneziaRuSplit.psm1` and `amnezia-ru-direct.ps1` to
-   `%ProgramFiles%\amnezia-ru-split`;
+1. copies `AmneziaRuSplit.psm1`, `amnezia-ru-direct.ps1`, the GUI and its
+   `.cmd` launcher to `%ProgramFiles%\amnezia-ru-split`;
 2. writes the CIDR list, state and log to `%ProgramData%\amnezia-ru-split`;
 3. registers the **AmneziaRuSplit** scheduled task (runs as `SYSTEM` at startup);
-4. applies the split immediately, unless the VPN is currently down (the watcher
+4. creates an **Amnezia RU Split** shortcut in the Start Menu;
+5. applies the split immediately, unless the VPN is currently down (the watcher
    will apply it on the next reconnect).
 
 If `data/ru_cidrs.txt` is missing, the installer downloads the current list.
@@ -37,6 +38,19 @@ Preview without changing anything (no Administrator needed):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -DryRun
 ```
+
+## Typical workflow
+
+1. Install once (previous section).
+2. Open AmneziaVPN and connect to a server.
+3. Wait up to 15 seconds. The `AmneziaRuSplit` task adds the routes and WFP
+   permits automatically; Russian sites go directly, everything else through
+   the tunnel.
+4. Nothing else is required every day. The GUI is optional (see below).
+
+Do **not** enable AmneziaVPN's own split-tunneling toggle. The addresses are
+written into its settings only so they are visible; Amnezia cannot process
+thousands of exclusions and freezes. Enforcement is done by our task.
 
 ### Verify
 
@@ -109,6 +123,35 @@ split routes show up in `route print` as `NetMgmt` with metric `24178`.
    and filters, so a VPN reconnect or DHCP change is handled automatically.
    When the VPN is down it removes the routes, filters and DNS override. The
    task restarts itself up to 3 times if it crashes.
+
+5. **AmneziaVPN's split-tunneling list.** The helper also writes the CIDR list
+   into Amnezia's `Conf/ExceptSites` setting (`REG_BINARY`, QSettings
+   `@Variant` payload), so the addresses are visible under *Settings → Split
+   tunneling*. The built-in toggle is kept **off** on purpose: Amnezia tries to
+   install every entry itself and becomes unresponsive with thousands of
+   routes. The previous values are backed up to
+   `%ProgramData%\amnezia-ru-split\amnezia-settings-backup.json` and restored
+   on `-Uninstall` (or by the GUI's "Отключить разделение"). Restart AmneziaVPN
+   after the first sync to see the list.
+
+## GUI
+
+After installation open **Amnezia RU Split** from the Start Menu, or run:
+
+```powershell
+%ProgramFiles%\amnezia-ru-split\AmneziaRuSplit.GUI.cmd
+```
+
+The GUI self-elevates (UAC) and shows a single window with:
+
+- VPN, route and WFP-filter status in the header;
+- one toggle button: **Включить разделение** (apply) or **Отключить разделение**
+  (remove routes, filters and the DNS override) depending on the current state;
+- a live process log with timestamps.
+
+All heavy work runs in a background runspace, so the window stays responsive.
+The GUI is only a front end: it calls the same module and the scheduled task
+continues to keep the split applied after the window is closed.
 
 ## Helper CLI
 

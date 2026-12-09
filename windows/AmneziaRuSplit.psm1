@@ -1,4 +1,4 @@
-# amnezia-ru-split — Windows core module
+﻿# amnezia-ru-split — Windows core module
 #
 # Keeps Russian IPv4 subnets outside the AmneziaWG VPN on Windows:
 #   * more-specific routes via the physical gateway;
@@ -18,13 +18,17 @@ $script:WfpMarkerKey   = '6f9a2f6e-2d5a-4f3c-9d1b-7a1f5e8c4b22'
 $script:CidrUrl = 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt'
 $script:TaskName = 'AmneziaRuSplit'
 $script:CidrCache = @{}
+$script:AmneziaConfRegKey = 'Software\AmneziaVPN.ORG\AmneziaVPN\Conf'
+$script:AmneziaBackupName = 'amnezia-settings-backup.json'
 
 $script:NativeSource = @'
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace AmneziaRuSplit
 {
@@ -855,6 +859,44 @@ namespace AmneziaRuSplit
             }
         }
 
+        private static void WriteUInt32BE(Stream stream, uint value)
+        {
+            stream.WriteByte((byte)(value >> 24));
+            stream.WriteByte((byte)(value >> 16));
+            stream.WriteByte((byte)(value >> 8));
+            stream.WriteByte((byte)value);
+        }
+
+        // Builds the QSettings string QSettings uses on Windows for a
+        // QVariantMap<QString, QStringList> (QDataStream Qt_4_0 payload wrapped
+        // in "@Variant(...)"). Each key is a CIDR with an empty IP list, which
+        // is exactly how Amnezia stores IP/subnet split-tunneling entries.
+        public static string EncodeAmneziaSites(string[] sites)
+        {
+            string[] sorted = sites == null ? new string[0] : (string[])sites.Clone();
+            Array.Sort(sorted, StringComparer.Ordinal);
+
+            using (MemoryStream ms = new MemoryStream())
+            {
+                WriteUInt32BE(ms, 8);                    // QMetaType::QVariantMap
+                WriteUInt32BE(ms, (uint)sorted.Length);  // map size
+                foreach (string site in sorted)
+                {
+                    byte[] utf16 = Encoding.BigEndianUnicode.GetBytes(site);
+                    WriteUInt32BE(ms, (uint)utf16.Length); // writeBytes: byte count
+                    ms.Write(utf16, 0, utf16.Length);
+                    WriteUInt32BE(ms, 11);               // QMetaType::QStringList
+                    WriteUInt32BE(ms, 0);                // empty list
+                }
+
+                byte[] data = ms.ToArray();
+                StringBuilder sb = new StringBuilder("@Variant(", data.Length + 16);
+                foreach (byte b in data) sb.Append((char)b);
+                sb.Append(')');
+                return sb.ToString();
+            }
+        }
+
         public static uint AddRoute(string prefix, string nextHop, uint interfaceIndex, uint metric)
         {
             MIB_IPFORWARD_ROW2 row = MakeRouteRow(prefix, nextHop, interfaceIndex, metric);
@@ -979,6 +1021,15 @@ function Write-RuSplitLog {
     } catch {
         # Logging must never break routing.
     }
+}
+
+function Send-RuSplitProgress {
+    param(
+        $Progress,
+        [string]$Message
+    )
+    if (-not $Progress) { return }
+    try { & $Progress $Message } catch { }
 }
 
 function ConvertTo-IPv4Number {
@@ -1455,7 +1506,7 @@ function Read-RuSplitState {
     }
     try {
         $state = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($name in @('Version', 'CidrHash', 'Routes', 'Physical', 'Firewall', 'Dns', 'AppliedAt', 'Gateway')) {
+        foreach ($name in @('Version', 'CidrHash', 'Routes', 'Physical', 'Firewall', 'Dns', 'AppliedAt', 'Gateway', 'AmneziaSync')) {
             if (-not $state.PSObject.Properties[$name]) {
                 $default = if ($name -eq 'Version') { 1 } elseif ($name -eq 'Routes') { @() } else { $null }
                 $state | Add-Member -NotePropertyName $name -NotePropertyValue $default
@@ -1483,6 +1534,211 @@ function Save-RuSplitState {
     $json = $State | ConvertTo-Json -Depth 8
     [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $StateFile -Force
+}
+
+function Get-AmneziaRegistrySnapshot {
+    $snapshot = [pscustomobject]@{
+        ConfExisted     = $false
+        RouteMode       = $null
+        RouteModeKind   = $null
+        Enabled         = $null
+        EnabledKind     = $null
+        HasExceptSites  = $false
+        ExceptSitesKind = $null
+        ExceptSitesRaw  = $null
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:AmneziaConfRegKey)
+    if (-not $key) { return $snapshot }
+    $snapshot.ConfExisted = $true
+    try {
+        $names = @($key.GetValueNames())
+        if ($names -contains 'routeMode') {
+            $snapshot.RouteMode = $key.GetValue('routeMode')
+            $snapshot.RouteModeKind = [string]$key.GetValueKind('routeMode')
+        }
+        if ($names -contains 'sitesSplitTunnelingEnabled') {
+            $snapshot.Enabled = $key.GetValue('sitesSplitTunnelingEnabled')
+            $snapshot.EnabledKind = [string]$key.GetValueKind('sitesSplitTunnelingEnabled')
+        }
+        if ($names -contains 'ExceptSites') {
+            $snapshot.HasExceptSites = $true
+            $snapshot.ExceptSitesKind = [string]$key.GetValueKind('ExceptSites')
+            $snapshot.ExceptSitesRaw = $key.GetValue('ExceptSites')
+        }
+    } finally {
+        $key.Close()
+    }
+    return $snapshot
+}
+
+function ConvertTo-AmneziaRawBase64 {
+    param([string]$Text)
+    if ($null -eq $Text) { return $null }
+    return [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Text))
+}
+
+function ConvertFrom-AmneziaRawBase64 {
+    param([string]$Base64)
+    if (-not $Base64) { return $null }
+    return [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Base64))
+}
+
+function Get-AmneziaExceptSitesBytes {
+    param($Snapshot)
+    if (-not $Snapshot.HasExceptSites -or $null -eq $Snapshot.ExceptSitesRaw) { return $null }
+    if ($Snapshot.ExceptSitesKind -eq 'Binary') { return [byte[]]$Snapshot.ExceptSitesRaw }
+    return [System.Text.Encoding]::Unicode.GetBytes([string]$Snapshot.ExceptSitesRaw)
+}
+
+function Get-AmneziaBackupPath {
+    return Join-Path (Get-RuSplitPaths).DataDir $script:AmneziaBackupName
+}
+
+function Sync-AmneziaSplitSettings {
+    param(
+        [Parameter(Mandatory)][string[]]$Cidrs,
+        [string]$StateFile,
+        [switch]$Force,
+        [scriptblock]$Progress
+    )
+    Initialize-Native
+    if (-not $StateFile) { $StateFile = (Get-RuSplitPaths).StateFile }
+    $paths = Get-RuSplitPaths
+    $backupPath = Join-Path $paths.DataDir $script:AmneziaBackupName
+
+    if (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'AmneziaVPN\AmneziaVPN.exe'))) {
+        return [pscustomobject]@{ Changed = $false; Count = 0; Length = 0; Hash = $null; Running = $false; Reason = 'not-installed'; BackupPath = $backupPath }
+    }
+
+    $hash = Get-CidrHash -Cidrs $Cidrs
+    Send-RuSplitProgress -Progress $Progress -Message 'Запись адресов в AmneziaVPN…'
+    $snapshot = Get-AmneziaRegistrySnapshot
+    $state = Read-RuSplitState -StateFile $StateFile
+    $synced = $state.AmneziaSync
+    $currentBytes = Get-AmneziaExceptSitesBytes -Snapshot $snapshot
+    $currentLength = if ($currentBytes) { $currentBytes.Length } else { -1 }
+    $modeOk = ($snapshot.RouteMode -eq 2)
+    $enabledOk = ([string]$snapshot.Enabled -eq 'false')
+
+    if (-not $Force -and $synced -and $synced.Hash -eq $hash -and [int]$synced.Length -eq $currentLength -and $modeOk -and $enabledOk) {
+        Send-RuSplitProgress -Progress $Progress -Message ("AmneziaVPN: адреса уже записаны ({0})." -f $Cidrs.Count)
+        return [pscustomobject]@{
+            Changed = $false; Count = $Cidrs.Count; Length = $currentLength; Hash = $hash
+            Running = [bool](@(Get-Process -Name 'AmneziaVPN' -ErrorAction SilentlyContinue).Count -gt 0)
+            Reason = 'up-to-date'; BackupPath = $backupPath
+        }
+    }
+
+    $encoded = [AmneziaRuSplit.Native]::EncodeAmneziaSites([string[]]$Cidrs)
+
+    $backupDir = Split-Path -Parent $backupPath
+    if ($backupDir -and -not (Test-Path -LiteralPath $backupDir)) {
+        New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath $backupPath)) {
+        $backup = [pscustomobject]@{
+            Version           = 1
+            Created           = (Get-Date).ToString('o')
+            ConfExisted       = [bool]$snapshot.ConfExisted
+            RouteMode         = $snapshot.RouteMode
+            RouteModeKind     = $snapshot.RouteModeKind
+            Enabled           = $snapshot.Enabled
+            EnabledKind       = $snapshot.EnabledKind
+            HasExceptSites    = [bool]$snapshot.HasExceptSites
+            ExceptSitesKind   = $snapshot.ExceptSitesKind
+            ExceptSitesBase64 = if ($currentBytes) { [Convert]::ToBase64String($currentBytes) } else { $null }
+        }
+        $json = $backup | ConvertTo-Json -Depth 5
+        [System.IO.File]::WriteAllText($backupPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    $encodedBytes = [System.Text.Encoding]::Unicode.GetBytes($encoded)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($script:AmneziaConfRegKey)
+    try {
+        $key.SetValue('ExceptSites', $encodedBytes, [Microsoft.Win32.RegistryValueKind]::Binary)
+        $key.SetValue('routeMode', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
+        # Keep the list visible in Amnezia's UI, but do not let Amnezia apply
+        # thousands of exclusions itself (it becomes unresponsive). Our own
+        # routes and WFP permits do the actual work.
+        $key.SetValue('sitesSplitTunnelingEnabled', 'false', [Microsoft.Win32.RegistryValueKind]::String)
+    } finally {
+        $key.Close()
+    }
+
+    $running = [bool](@(Get-Process -Name 'AmneziaVPN' -ErrorAction SilentlyContinue).Count -gt 0)
+    Send-RuSplitProgress -Progress $Progress -Message ("AmneziaVPN: {0} адресов записано в раздельное туннелирование (встроенное применение отключено)." -f $Cidrs.Count)
+    if ($running) {
+        Send-RuSplitProgress -Progress $Progress -Message 'AmneziaVPN запущена: перезапустите её, чтобы увидеть список адресов.'
+    }
+
+    [pscustomobject]@{
+        Changed = $true; Count = $Cidrs.Count; Length = $encodedBytes.Length; Hash = $hash
+        Running = $running; Reason = 'written'; BackupPath = $backupPath
+    }
+}
+
+function Restore-AmneziaSplitSettings {
+    param([string]$StateFile)
+    $paths = Get-RuSplitPaths
+    $backupPath = Join-Path $paths.DataDir $script:AmneziaBackupName
+    if (-not (Test-Path -LiteralPath $backupPath)) {
+        return [pscustomobject]@{ Changed = $false; Reason = 'no-backup' }
+    }
+    try {
+        $backup = Get-Content -LiteralPath $backupPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return [pscustomobject]@{ Changed = $false; Reason = 'bad-backup' }
+    }
+
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:AmneziaConfRegKey, $true)
+    if (-not $key) {
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        return [pscustomobject]@{ Changed = $false; Reason = 'missing-key' }
+    }
+    try {
+        if ($backup.HasExceptSites) {
+            $bytes = [Convert]::FromBase64String([string]$backup.ExceptSitesBase64)
+            if ($backup.ExceptSitesKind -eq 'String') {
+                $key.SetValue('ExceptSites', [System.Text.Encoding]::Unicode.GetString($bytes), [Microsoft.Win32.RegistryValueKind]::String)
+            } else {
+                $key.SetValue('ExceptSites', $bytes, [Microsoft.Win32.RegistryValueKind]::Binary)
+            }
+        } else {
+            $key.DeleteValue('ExceptSites', $false)
+        }
+
+        if ($null -ne $backup.RouteMode) {
+            $key.SetValue('routeMode', [int]$backup.RouteMode, [Microsoft.Win32.RegistryValueKind]::DWord)
+        } else {
+            $key.DeleteValue('routeMode', $false)
+        }
+
+        if ($null -ne $backup.Enabled) {
+            $kind = if ($backup.EnabledKind -eq 'DWord') { [Microsoft.Win32.RegistryValueKind]::DWord } else { [Microsoft.Win32.RegistryValueKind]::String }
+            $key.SetValue('sitesSplitTunnelingEnabled', $backup.Enabled, $kind)
+        } else {
+            $key.DeleteValue('sitesSplitTunnelingEnabled', $false)
+        }
+    } finally {
+        $key.Close()
+    }
+
+    if (-not $backup.ConfExisted) {
+        try {
+            $conf = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:AmneziaConfRegKey, $true)
+            if ($conf) {
+                if ($conf.SubKeyCount -eq 0 -and $conf.ValueCount -eq 0) {
+                    $conf.Close()
+                    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($script:AmneziaConfRegKey, $false)
+                } else {
+                    $conf.Close()
+                }
+            }
+        } catch { }
+    }
+
+    Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+    [pscustomobject]@{ Changed = $true; Reason = 'restored' }
 }
 
 function Get-PhysicalDnsServers {
@@ -1551,11 +1807,14 @@ function Invoke-RuSplitCleanup {
     param(
         [string]$StateFile,
         [string]$LogFile,
-        [switch]$KeepDns
+        [switch]$KeepDns,
+        [switch]$RestoreAmnezia,
+        [scriptblock]$Progress
     )
     $state = Read-RuSplitState -StateFile $StateFile
     $changed = $false
 
+    Send-RuSplitProgress -Progress $Progress -Message 'Удаление маршрутов…'
     if ($state.Routes -and $state.Routes.Count -gt 0 -and $state.Physical) {
         $existing = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)
         $previous = @($state.Routes)
@@ -1563,13 +1822,16 @@ function Invoke-RuSplitCleanup {
         foreach ($route in $plan.ToRemove) {
             if (Remove-RouteObject -Route $route) { $changed = $true }
         }
+        Send-RuSplitProgress -Progress $Progress -Message ("Маршруты удалены: {0}." -f $plan.ToRemove.Count)
     }
 
+    Send-RuSplitProgress -Progress $Progress -Message 'Удаление WFP-фильтров…'
     if ($state.Firewall -and $state.Firewall.Installed) {
         $sub = if ($state.Firewall.SublayerKey) { [string]$state.Firewall.SublayerKey } else { $script:WfpSubLayerKey }
         try {
             $r = Invoke-FirewallCleanup -SublayerKey $sub
             if ($r.Deleted -gt 0) { $changed = $true }
+            Send-RuSplitProgress -Progress $Progress -Message ("WFP-фильтры удалены: {0}." -f $r.Deleted)
         } catch {
             Write-RuSplitLog -Message "Firewall cleanup failed: $($_.Exception.Message)" -Level WARN -LogFile $LogFile
         }
@@ -1589,10 +1851,25 @@ function Invoke-RuSplitCleanup {
         }
     }
 
+    if ($RestoreAmnezia -and ($state.AmneziaSync -or (Test-Path -LiteralPath (Get-AmneziaBackupPath)))) {
+        Send-RuSplitProgress -Progress $Progress -Message 'Восстановление настроек AmneziaVPN…'
+        try {
+            $restored = Restore-AmneziaSplitSettings -StateFile $StateFile
+            if ($restored.Changed) {
+                $changed = $true
+                $state.AmneziaSync = $null
+                Send-RuSplitProgress -Progress $Progress -Message 'AmneziaVPN: предыдущие настройки раздельного туннелирования восстановлены.'
+            }
+        } catch {
+            Write-RuSplitLog -Message "AmneziaVPN settings restore failed: $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+        }
+    }
+
     if ($changed) {
         $state.Routes = @()
         if ($state.Firewall) { $state.Firewall.Installed = $false }
         if ($state.Dns) { $state.Dns.Changed = $false }
+        if ($state.AmneziaSync) { $state.AmneziaSync = $null }
         Save-RuSplitState -State $state -StateFile $StateFile
     }
     [pscustomobject]@{ Changed = $changed }
@@ -1611,7 +1888,9 @@ function Invoke-RuSplitOnce {
         [string]$PhysicalGateway,
         [int]$PhysicalInterfaceIndex = -1,
         [string]$SublayerKey,
-        [string]$MarkerKey
+        [string]$MarkerKey,
+        [scriptblock]$Progress,
+        [switch]$SkipAmneziaSync
     )
     $paths = Get-RuSplitPaths
     if (-not $CidrFile) { $CidrFile = $paths.DataFile }
@@ -1627,6 +1906,7 @@ function Invoke-RuSplitOnce {
     }
     $hash = Get-CidrHash -Cidrs $cidrs
 
+    Send-RuSplitProgress -Progress $Progress -Message 'Проверка подключения AmneziaVPN…'
     $vpn = $null
     $adapters = $null
     $routeSummary = $null
@@ -1643,15 +1923,39 @@ function Invoke-RuSplitOnce {
     }
 
     if (-not $vpn -and -not $Force) {
+        Send-RuSplitProgress -Progress $Progress -Message 'VPN не подключён: применять маршруты нечего.'
+
+        # The split-tunneling list in AmneziaVPN is useful even while the VPN is
+        # down (the user can see the addresses). Keep it in sync here too.
+        if (-not $SkipAmneziaSync) {
+            try {
+                $idleSync = Sync-AmneziaSplitSettings -Cidrs $cidrs -StateFile $StateFile -Progress $Progress
+                if ($idleSync -and $idleSync.Changed) {
+                    $state.AmneziaSync = [pscustomobject]@{
+                        Hash = $idleSync.Hash
+                        Count = [int]$idleSync.Count
+                        Length = [int]$idleSync.Length
+                    }
+                    Save-RuSplitState -State $state -StateFile $StateFile
+                }
+            } catch {
+                Write-RuSplitLog -Message "AmneziaVPN settings sync failed: $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+            }
+        }
+
         $wasActive = ($state.Routes -and $state.Routes.Count -gt 0) -or ($state.Firewall -and $state.Firewall.Installed) -or ($state.Dns -and $state.Dns.Changed)
         if ($wasActive) {
-            Invoke-RuSplitCleanup -StateFile $StateFile -LogFile $LogFile | Out-Null
+            Invoke-RuSplitCleanup -StateFile $StateFile -LogFile $LogFile -Progress $Progress | Out-Null
             Write-RuSplitLog -Message 'VPN is down: removed split routes and firewall filters.' -LogFile $LogFile
             return [pscustomobject]@{ Vpn = $false; Changed = $true; Reason = 'cleanup'; Routes = 0; Filters = 0 }
         }
         return [pscustomobject]@{ Vpn = $false; Changed = $false; Reason = 'vpn-down'; Routes = 0; Filters = 0 }
     }
+    if ($vpn) {
+        Send-RuSplitProgress -Progress $Progress -Message ("VPN подключён: {0} (интерфейс {1})." -f $vpn.InterfaceAlias, $vpn.InterfaceIndex)
+    }
 
+    Send-RuSplitProgress -Progress $Progress -Message 'Поиск физического шлюза…'
     $physical = $null
     if ($PhysicalGateway -and $PhysicalInterfaceIndex -ge 0) {
         $physical = [pscustomobject]@{
@@ -1674,9 +1978,11 @@ function Invoke-RuSplitOnce {
         }
     }
     if (-not $physical) {
+        Send-RuSplitProgress -Progress $Progress -Message 'Физический шлюз не найден.'
         Write-RuSplitLog -Message 'No physical default gateway found; cannot install split routes.' -Level WARN -LogFile $LogFile
         return [pscustomobject]@{ Vpn = [bool]$vpn; Changed = $false; Reason = 'no-gateway'; Routes = 0; Filters = 0 }
     }
+    Send-RuSplitProgress -Progress $Progress -Message ("Физический шлюз: {0} ({1})." -f $physical.Gateway, $physical.InterfaceAlias)
 
     $previousRoutes = @()
     $previousGateway = $null
@@ -1687,6 +1993,7 @@ function Invoke-RuSplitOnce {
         $previousIndex = [int]$state.Physical.InterfaceIndex
     }
 
+    Send-RuSplitProgress -Progress $Progress -Message 'Применение маршрутов…'
     $routeResult = $null
     $fastRouteCheck = ($state.CidrHash -eq $hash) -and
         $state.Physical -and
@@ -1709,6 +2016,11 @@ function Invoke-RuSplitOnce {
     if ($routeResult.Errors.Count -gt 0) {
         Write-RuSplitLog -Message ("Route errors: " + ($routeResult.Errors -join '; ')) -Level WARN -LogFile $LogFile
     }
+    if ($routeResult.HasChanges) {
+        Send-RuSplitProgress -Progress $Progress -Message ("Маршруты: добавлено {0}, удалено {1}." -f $routeResult.Added, $routeResult.Removed)
+    } else {
+        Send-RuSplitProgress -Progress $Progress -Message ("Маршруты уже на месте: {0}." -f $routeResult.AlreadyPresent)
+    }
 
     $ranges = @(Get-MergedIPv4Ranges -Cidrs $cidrs)
     $dnsAddresses = New-Object System.Collections.Generic.List[uint32]
@@ -1726,6 +2038,7 @@ function Invoke-RuSplitOnce {
     $firewallHash = Get-CidrHash -Cidrs $fwComponents
     $firewallResult = [pscustomobject]@{ Changed = $false; Filters = 0; Skipped = $true; Hash = $firewallHash }
     if (-not $SkipFirewall) {
+        Send-RuSplitProgress -Progress $Progress -Message 'Применение WFP-фильтров…'
         $forceRebuild = $true
         if ($state.Firewall -and $state.Firewall.Installed -and $state.Firewall.Hash -eq $firewallHash) { $forceRebuild = $false }
         try {
@@ -1734,11 +2047,32 @@ function Invoke-RuSplitOnce {
             Write-RuSplitLog -Message "Firewall apply failed: $($_.Exception.Message)" -Level ERROR -LogFile $LogFile
             throw
         }
+        if ($firewallResult.Changed) {
+            Send-RuSplitProgress -Progress $Progress -Message ("WFP: {0} фильтров в слое {1}." -f $firewallResult.Filters, $firewallResult.TargetName)
+        } else {
+            Send-RuSplitProgress -Progress $Progress -Message ("WFP: без изменений ({0} фильтров)." -f $firewallResult.Filters)
+        }
     }
 
+    Send-RuSplitProgress -Progress $Progress -Message 'Проверка DNS…'
     $dnsResult = [pscustomobject]@{ Changed = $false; Applied = $false; Restored = $false }
     if (-not $SkipDns) {
         $dnsResult = Invoke-DnsFallback -Physical $physical -State $state -StateFile $StateFile -SkipDns:$false
+    }
+    if ($dnsResult.Applied) {
+        Send-RuSplitProgress -Progress $Progress -Message 'DNS: переключён на 1.1.1.1 / 1.0.0.1.'
+    } else {
+        Send-RuSplitProgress -Progress $Progress -Message 'DNS в порядке.'
+    }
+
+    $amneziaSync = $null
+    if (-not $SkipAmneziaSync) {
+        try {
+            $amneziaSync = Sync-AmneziaSplitSettings -Cidrs $cidrs -StateFile $StateFile -Progress $Progress
+        } catch {
+            Write-RuSplitLog -Message "AmneziaVPN settings sync failed: $($_.Exception.Message)" -Level WARN -LogFile $LogFile
+            Send-RuSplitProgress -Progress $Progress -Message ('AmneziaVPN: не удалось записать настройки: ' + $_.Exception.Message)
+        }
     }
 
     $newState = [pscustomobject]@{
@@ -1780,9 +2114,20 @@ function Invoke-RuSplitOnce {
         } else {
             $null
         }
+        AmneziaSync = if ($amneziaSync) {
+            [pscustomobject]@{
+                Hash = $amneziaSync.Hash
+                Count = [int]$amneziaSync.Count
+                Length = [int]$amneziaSync.Length
+            }
+        } elseif ($state.AmneziaSync) {
+            $state.AmneziaSync
+        } else {
+            $null
+        }
     }
 
-    $changed = $routeResult.HasChanges -or $firewallResult.Changed -or $dnsResult.Changed
+    $changed = $routeResult.HasChanges -or $firewallResult.Changed -or $dnsResult.Changed -or [bool]($amneziaSync -and $amneziaSync.Changed)
     if ($changed -or -not (Test-Path -LiteralPath $StateFile)) {
         Save-RuSplitState -State $newState -StateFile $StateFile
     }
@@ -1794,6 +2139,9 @@ function Invoke-RuSplitOnce {
     }
     if ($dnsResult.Applied) {
         Write-RuSplitLog -Message 'DNS: switched the physical adapter to 1.1.1.1/1.0.0.1.' -LogFile $LogFile
+    }
+    if ($amneziaSync -and $amneziaSync.Changed) {
+        Write-RuSplitLog -Message ("AmneziaVPN: {0} split-tunneling addresses written to the registry." -f $amneziaSync.Count) -LogFile $LogFile
     }
 
     [pscustomobject]@{
@@ -1809,6 +2157,9 @@ function Invoke-RuSplitOnce {
         RouteRemoved = [int]$routeResult.Removed
         RoutePresent = [int]$routeResult.AlreadyPresent
         DnsApplied = [bool]$dnsResult.Applied
+        AmneziaSynced = [bool]($amneziaSync -and $amneziaSync.Changed)
+        AmneziaCount = if ($amneziaSync) { [int]$amneziaSync.Count } else { 0 }
+        AmneziaRunning = [bool]($amneziaSync -and $amneziaSync.Running)
     }
 }
 
@@ -1819,13 +2170,14 @@ function Watch-RuSplit {
         [string]$LogFile,
         [int]$IntervalSeconds = 10,
         [switch]$SkipDns,
-        [switch]$SkipFirewall
+        [switch]$SkipFirewall,
+        [switch]$SkipAmneziaSync
     )
     if ($IntervalSeconds -lt 1) { $IntervalSeconds = 10 }
     Write-RuSplitLog -Message "Watcher started (interval ${IntervalSeconds}s)." -LogFile $LogFile
     while ($true) {
         try {
-            Invoke-RuSplitOnce -CidrFile $CidrFile -StateFile $StateFile -LogFile $LogFile -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall | Out-Null
+            Invoke-RuSplitOnce -CidrFile $CidrFile -StateFile $StateFile -LogFile $LogFile -SkipDns:$SkipDns -SkipFirewall:$SkipFirewall -SkipAmneziaSync:$SkipAmneziaSync | Out-Null
         } catch {
             Write-RuSplitLog -Message "Apply failed: $($_.Exception.Message)" -Level ERROR -LogFile $LogFile
         }
@@ -1869,10 +2221,47 @@ function Test-RuSplitStatus {
     }
 }
 
+function Get-RuSplitSnapshot {
+    param(
+        [string]$CidrFile,
+        [string]$StateFile
+    )
+    Initialize-Native
+    $paths = Get-RuSplitPaths
+    if (-not $CidrFile) { $CidrFile = $paths.DataFile }
+    if (-not $StateFile) { $StateFile = $paths.StateFile }
+
+    $state = Read-RuSplitState -StateFile $StateFile
+    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)
+    $summary = @(Get-DefaultRouteSummary)
+    $services = @(Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue)
+    $metrics = Get-InterfaceMetrics
+    $vpn = Get-AmneziaVpn -Adapters $adapters -Routes $summary -Services $services
+    $physical = Get-PhysicalGateway -Adapters $adapters -Routes $summary -Configs @() -Metrics $metrics
+
+    $cidrs = @()
+    if (Test-Path -LiteralPath $CidrFile) { $cidrs = @(Read-CidrList -Path $CidrFile) }
+    $present = 0
+    if ($physical -and $cidrs.Count -gt 0) {
+        $present = [AmneziaRuSplit.Native]::CountOurRoutes([string[]]$cidrs, [uint32]$physical.InterfaceIndex, [string]$physical.Gateway)
+    }
+
+    [pscustomobject]@{
+        Vpn           = $vpn
+        Physical      = $physical
+        Cidrs         = $cidrs.Count
+        RoutesPresent = $present
+        Filters       = (Get-FirewallFilterCount)
+        Marker        = (Test-FirewallMarker)
+        TargetName    = if ($state.Firewall) { [string]$state.Firewall.TargetName } else { $null }
+        State         = $state
+    }
+}
+
 Export-ModuleMember -Function `
     Initialize-Native, Get-RuSplitPaths, Write-RuSplitLog, ConvertTo-IPv4Number, ConvertFrom-IPv4Number, `
     ConvertTo-NormalCidr, Read-CidrList, Get-CidrHash, Get-MergedIPv4Ranges, Test-IsVpnAdapter, `
     Get-AmneziaVpn, Get-PhysicalGateway, Get-DefaultRouteSummary, Get-RoutePlan, Invoke-RouteApply, Invoke-FirewallApply, `
     Invoke-FirewallCleanup, Get-FirewallFilterCount, Test-FirewallMarker, Read-RuSplitState, `
     Save-RuSplitState, Get-PhysicalDnsServers, Test-DnsResolution, Invoke-DnsFallback, `
-    Invoke-RuSplitCleanup, Invoke-RuSplitOnce, Watch-RuSplit, Test-RuSplitStatus
+    Invoke-RuSplitCleanup, Invoke-RuSplitOnce, Watch-RuSplit, Test-RuSplitStatus, Get-RuSplitSnapshot

@@ -80,6 +80,7 @@ function Test-Administrator {
 
 $modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'AmneziaRuSplit.psm1'
 Import-Module $modulePath -Force
+Initialize-Native
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("amnezia-ru-split-tests-{0}" -f [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
@@ -235,6 +236,17 @@ try {
     Test-Case 'Returns a safe default when the file is missing' {
         $read = Read-RuSplitState -StateFile (Join-Path $tmpDir 'missing.json')
         $read.Version -eq 1 -and @($read.Routes).Count -eq 0 -and $null -eq $read.Physical
+    }
+
+    Write-Host 'AmneziaVPN settings payload' -ForegroundColor Cyan
+    Test-Case 'Builds a QSettings @Variant map' {
+        $payload = [AmneziaRuSplit.Native]::EncodeAmneziaSites(@('5.0.0.0/8', '1.2.3.0/24'))
+        $payload.StartsWith('@Variant(') -and $payload.EndsWith(')') -and $payload.Length -gt 40
+    }
+    Test-Case 'Payload is deterministic' {
+        $a = [AmneziaRuSplit.Native]::EncodeAmneziaSites(@('5.0.0.0/8', '1.2.3.0/24'))
+        $b = [AmneziaRuSplit.Native]::EncodeAmneziaSites(@('1.2.3.0/24', '5.0.0.0/8'))
+        $a -eq $b
     }
 
     if ($Integration) {

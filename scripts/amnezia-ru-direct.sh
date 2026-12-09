@@ -3,7 +3,45 @@
 #
 # Installed as /usr/local/bin/amnezia-ru-direct.sh and run periodically by
 # amnezia-ru-direct.timer. Idempotent: exits quickly when everything is done.
+#
+#   amnezia-ru-direct.sh             apply now
+#   amnezia-ru-direct.sh --cleanup   remove our routes / nft rule / marker
+#
 set -u
+
+STATE_DIR="/run/amnezia-ru-split"
+MARKER="$STATE_DIR/applied"
+
+CLEANUP=0
+case "${1:-}" in
+    --cleanup) CLEANUP=1 ;;
+    --apply|"") ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
+if [ "$CLEANUP" -eq 1 ]; then
+    if command -v nft >/dev/null 2>&1; then
+        CHAIN="$(nft list table ip filter 2>/dev/null \
+            | sed -n 's/.*chain \(.*allowNets\).*/\1/p' | head -n1)"
+        if [ -z "${CHAIN:-}" ] && nft list chain ip filter amnvpn.anchors >/dev/null 2>&1; then
+            CHAIN="amnvpn.anchors"
+        fi
+        if [ -n "${CHAIN:-}" ]; then
+            nft -a list chain ip filter "$CHAIN" 2>/dev/null \
+                | awk '/ru_direct/ {for (i=1; i<=NF; i++) if ($i=="handle") print $(i+1)}' \
+                | while read -r handle; do
+                    [ -n "$handle" ] && nft delete rule ip filter "$CHAIN" handle "$handle" 2>/dev/null || true
+                done
+        fi
+        nft delete set ip filter ru_direct 2>/dev/null || true
+    fi
+    if [ -r /etc/amnezia-ru-cidrs.txt ] && command -v ip >/dev/null 2>&1; then
+        awk '{print "route del " $1}' /etc/amnezia-ru-cidrs.txt \
+            | ip -force -batch - >/dev/null 2>&1 || true
+    fi
+    rm -f "$MARKER"
+    exit 0
+fi
 
 # ---- 1) direct routes for RU subnets ----
 # The VPN installs 0.0.0.0/1 + 128.0.0.0/1 via amn0. More specific routes via the
@@ -60,6 +98,11 @@ if [ -d /sys/class/net/amn0 ] && [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.c
             printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\n' > /etc/resolv.conf
         fi
     fi
+fi
+
+if [ -d /sys/class/net/amn0 ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    date +%s > "$MARKER" 2>/dev/null || true
 fi
 
 exit 0
