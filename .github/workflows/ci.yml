@@ -44,3 +44,37 @@ jobs:
 
       - name: Installer dry-run
         run: ./install.sh --dry-run
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          $files = @(
+            'windows/AmneziaRuSplit.psm1',
+            'windows/amnezia-ru-direct.ps1',
+            'windows/install.ps1',
+            'windows/tests/Run-Tests.ps1'
+          )
+          $failed = $false
+          foreach ($file in $files) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $file), [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Error "$file`: $_" }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Unit tests
+        shell: pwsh
+        run: ./windows/tests/Run-Tests.ps1
+
+      - name: Installer dry-run
+        shell: pwsh
+        run: ./windows/install.ps1 -DryRun

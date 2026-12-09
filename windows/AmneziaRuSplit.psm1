@@ -735,7 +735,7 @@ namespace AmneziaRuSplit
 
 function Initialize-Native {
     if (-not ('AmneziaRuSplit.Native' -as [type])) {
-        Add-Type -TypeDefinition $script:NativeSource -Language CSharp
+        Add-Type -TypeDefinition $script:NativeSource
     }
 }
 
@@ -1284,17 +1284,8 @@ function Invoke-DnsFallback {
     $fallback = @('1.1.1.1', '1.0.0.1')
 
     if ($State.Dns -and $State.Dns.Changed) {
-        if ($State.Dns.InterfaceIndex -eq $idx) {
-            $current = @(Get-PhysicalDnsServers -InterfaceIndex $idx)
-            $isOurs = ($current.Count -gt 0) -and -not (@($current | Where-Object { $_ -notin $fallback }).Count -gt 0)
-            if ($isOurs -and $State.Dns.Original.Count -gt 0) {
-                try {
-                    Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses $State.Dns.Original -ErrorAction Stop
-                    Clear-DnsClientCache -ErrorAction SilentlyContinue
-                    return [pscustomobject]@{ Changed = $true; Applied = $false; Restored = $true }
-                } catch { }
-            }
-        }
+        # DNS was already switched by us. Keep it while the VPN is up; it is
+        # restored by Invoke-RuSplitCleanup when the VPN goes down or on uninstall.
         return [pscustomobject]@{ Changed = $false; Applied = $false; Restored = $false }
     }
 
@@ -1462,7 +1453,7 @@ function Invoke-RuSplitOnce {
     $firewallResult = [pscustomobject]@{ Changed = $false; Filters = 0; Skipped = $true; Hash = $firewallHash }
     if (-not $SkipFirewall) {
         $forceRebuild = $true
-        if ($state.Firewall -and $state.Firewall.Hash -eq $firewallHash) { $forceRebuild = $false }
+        if ($state.Firewall -and $state.Firewall.Installed -and $state.Firewall.Hash -eq $firewallHash) { $forceRebuild = $false }
         try {
             $firewallResult = Invoke-FirewallApply -Ranges $ranges -Hash $firewallHash -SublayerKey $SublayerKey -MarkerKey $MarkerKey -DnsAddresses $dnsAddresses.ToArray() -Force:$forceRebuild
         } catch {
@@ -1488,14 +1479,18 @@ function Invoke-RuSplitOnce {
             Gateway = [string]$physical.Gateway
         }
         Routes = @($cidrs)
-        Firewall = [pscustomobject]@{
-            Installed = ((-not $SkipFirewall) -and (-not $firewallResult.Skipped))
-            Hash = $firewallHash
-            Filters = [int]$firewallResult.Filters
-            Ranges = $ranges.Count
-            SublayerKey = $SublayerKey
-            MarkerKey = $MarkerKey
-            IncludeInbound = $true
+        Firewall = if ($SkipFirewall) {
+            $state.Firewall
+        } else {
+            [pscustomobject]@{
+                Installed = (-not $firewallResult.Skipped)
+                Hash = $firewallHash
+                Filters = [int]$firewallResult.Filters
+                Ranges = $ranges.Count
+                SublayerKey = $SublayerKey
+                MarkerKey = $MarkerKey
+                IncludeInbound = $true
+            }
         }
         Dns = if ($dnsResult.Applied) {
             [pscustomobject]@{
@@ -1536,6 +1531,7 @@ function Invoke-RuSplitOnce {
         Filters = [int]$firewallResult.Filters
         RouteAdded = [int]$routeResult.Added
         RouteRemoved = [int]$routeResult.Removed
+        RoutePresent = [int]$routeResult.AlreadyPresent
         DnsApplied = [bool]$dnsResult.Applied
     }
 }

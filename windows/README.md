@@ -1,36 +1,178 @@
-# Windows support (planned)
+# Windows support
 
-Status: **not implemented yet**. Contributions welcome.
+Status: **supported** — PowerShell 5.1, Windows 10/11, AmneziaWG (Wintun).
 
-## Goal
+Keeps Russian IPv4 subnets outside the AmneziaWG VPN on Windows: RU traffic goes
+directly through the physical gateway, everything else goes through the tunnel.
 
-On Windows, AmneziaVPN uses AmneziaWG over WinTun. The task is the same as on
-Linux: keep Russian IPv4 subnets outside the VPN, everything else inside.
+## Requirements
 
-## Proposed approach
+- Windows 10/11 with Windows PowerShell 5.1 (built in, no extra runtimes);
+- AmneziaVPN connected over **AmneziaWG** (the `AmneziaVPN` / Wintun adapter);
+- an elevated prompt (Administrator) for install and verify.
 
-1. A PowerShell script (`windows/install.ps1`), run **as Administrator**.
-2. Detect the physical default gateway and interface index, excluding the
-   Amnezia/WinTun adapter.
-3. Add routes for every CIDR from `../data/ru_cidrs.txt`:
+OpenVPN / plain WireGuard use different adapters and are not detected.
 
-   ```powershell
-   New-NetRoute -DestinationPrefix $cidr -NextHop $gateway -InterfaceIndex $ifIndex
+## Install
+
+```powershell
+git clone https://github.com/Dmitriy-Grebenev/amnezia-ru-split.git
+cd amnezia-ru-split
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
+```
+
+Run it from an **elevated** PowerShell. The installer:
+
+1. copies `AmneziaRuSplit.psm1` and `amnezia-ru-direct.ps1` to
+   `%ProgramFiles%\amnezia-ru-split`;
+2. writes the CIDR list, state and log to `%ProgramData%\amnezia-ru-split`;
+3. registers the **AmneziaRuSplit** scheduled task (runs as `SYSTEM` at startup);
+4. applies the split immediately, unless the VPN is currently down (the watcher
+   will apply it on the next reconnect).
+
+If `data/ru_cidrs.txt` is missing, the installer downloads the current list.
+
+Preview without changing anything (no Administrator needed):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -DryRun
+```
+
+### Verify
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Verify
+Find-NetRoute -RemoteIPAddress 5.255.255.242 | Select-Object -First 1
+Find-NetRoute -RemoteIPAddress 1.1.1.1       | Select-Object -First 1
+```
+
+With the VPN connected, `5.255.255.242` (ya.ru) must resolve through the
+physical interface/gateway, while `1.1.1.1` uses the AmneziaVPN adapter. The
+split routes show up in `route print` as `NetMgmt` with metric `24178`.
+`-Verify` exits non-zero when the expected routes or WFP filters are missing.
+
+## How it works
+
+1. **Routes.** For every Russian IPv4 subnet the helper adds a route via the
+   physical gateway:
+
+   - protocol `NETMGMT` (3), metric `24178` (`0x5E72`, Amnezia's own
+     `EXCLUSION_ROUTE_METRIC`) — this keeps Amnezia's `WindowsRouteMonitor`
+     from treating the routes as foreign and removing them;
+   - more specific than the VPN's `0.0.0.0/1` + `128.0.0.0/1`, so they win.
+
+   Routes are added in one native batch (`CreateIpForwardEntry2`), which takes
+   a few seconds for the ~8700 prefixes instead of minutes with cmdlets.
+
+2. **Kill-switch.** Amnezia's Windows kill-switch is implemented with the
+   Windows Filtering Platform (WFP), not Windows Firewall, so firewall rules do
+   not help. The helper creates its own WFP sublayer (`Amnezia RU Split`,
+   weight `0xFFFF`, the maximum) and adds terminating `PERMIT` filters at weight
+   `15` for:
+
+   - `ALE_AUTH_CONNECT_V4` (outbound connections);
+   - `ALE_AUTH_RECV_ACCEPT_V4` (inbound connections).
+
+   Adjacent CIDRs are merged into ranges first (8698 prefixes → 7433 ranges),
+   so one filter covers a whole range instead of one filter per prefix. Filters
+   are installed inside WFP transactions in batches. A marker filter is used to
+   skip rebuilding when the CIDR list and DNS servers did not change.
+
+3. **DNS fallback.** Amnezia's kill-switch may allow only the VPN DNS. If name
+   resolution fails but `1.1.1.1` answers, the helper points the physical
+   adapter at `1.1.1.1`/`1.0.0.1`, remembers the previous servers in the state
+   file and clears the DNS cache. The override is restored when the VPN goes
+   down and on uninstall. WFP permits DNS (`:53`) to `1.1.1.1`, `1.0.0.1` and
+   the current physical DNS servers.
+
+4. **Watcher.** The scheduled task runs
+
+   ```
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden ^
+       -File "%ProgramFiles%\amnezia-ru-split\amnezia-ru-direct.ps1" ^
+       -Watch -IntervalSeconds 15
    ```
 
-   Routes must be more specific than the VPN routes (`0.0.0.0/1`,
-   `128.0.0.0/1`).
-4. Re-apply after VPN reconnect / reboot, e.g. via a Scheduled Task or a
-   service that watches the VPN adapter.
-5. Amnezia's kill-switch may block direct traffic on Windows as well. Options:
-   - disable the kill-switch, or
-   - add firewall allow rules for the RU subnets
-     (`New-NetFirewallRule -Direction Outbound -RemoteAddress ... -Action Allow`).
+   as `SYSTEM` at startup. Every 15 seconds it re-checks the adapter, routes
+   and filters, so a VPN reconnect or DHCP change is handled automatically.
+   When the VPN is down it removes the routes, filters and DNS override. The
+   task restarts itself up to 3 times if it crashes.
 
-## Notes
+## Helper CLI
 
-- Share the IPv4 list with Linux (`../data/ru_cidrs.txt`).
-- Do not ship untested code. Test on a real Windows machine with AmneziaWG and
-  a US/EU server; verify that `route print` shows RU subnets via the physical
-  gateway and that `.ru` sites work while other sites use the VPN.
-- Android is a separate task (VpnService + per-app/IP routing).
+The installed helper can also be used directly (elevated):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File `
+  "$env:ProgramFiles\amnezia-ru-split\amnezia-ru-direct.ps1" [options]
+```
+
+| Option | Meaning |
+| --- | --- |
+| *(none)* | apply once |
+| `-Watch` | run the re-apply loop (used by the task) |
+| `-Status` | print VPN/physical adapter, route and filter counts, DNS |
+| `-Cleanup` | remove routes, WFP filters and the DNS override |
+| `-Force` | apply even when the AmneziaWG adapter is not detected |
+| `-SkipDns` | do not touch DNS |
+| `-SkipFirewall` | routes only, no WFP permits |
+| `-IntervalSeconds N` | watcher poll interval (default 15) |
+| `-CidrFile` / `-StateFile` / `-LogFile` | override paths |
+
+Logs: `%ProgramData%\amnezia-ru-split\amnezia-ru-direct.log` (rotated at 1 MB).
+
+## Update the subnet list
+
+```powershell
+# from the repository, any shell with git bash/WSL:
+./tools/update-ru-cidrs.sh
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
+```
+
+Re-running the installer is safe: it updates files, refreshes the task and
+re-applies the split. The watcher rebuilds the WFP filters automatically when
+the CIDR hash changes.
+
+## Uninstall
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Uninstall
+```
+
+This stops and removes the scheduled task, deletes the routes and WFP filters,
+restores the DNS servers saved in the state file, and removes the installed
+files and logs. Routes added by Amnezia itself or by other tools are untouched.
+
+## Tests
+
+```powershell
+# unit tests (no Administrator needed)
+powershell -ExecutionPolicy Bypass -File .\windows\tests\Run-Tests.ps1
+
+# plus route + WFP integration using harmless 203.0.113.0/24 traffic
+powershell -ExecutionPolicy Bypass -File .\windows\tests\Run-Tests.ps1 -Integration
+```
+
+The integration test creates and removes one route and one WFP sublayer; it
+needs an elevated prompt.
+
+## Limitations and troubleshooting
+
+- **IPv4 only**, and IP-based (not domain-based), like the Linux version.
+- Route/filter re-application is poll-based (15 s). A reconnect is handled at
+  the next tick, not instantly.
+- The first apply takes roughly 30–60 s (thousands of routes and filters).
+  Later runs are cheap and only fix diffs.
+- The kill-switch part relies on WFP weights. If a future Amnezia version uses
+  an even higher sublayer weight, bump `SubLayerWeight` in
+  `windows/AmneziaRuSplit.psm1`.
+- If `-Verify` reports missing routes while the VPN is connected, check the log
+  and the task state:
+
+  ```powershell
+  Get-ScheduledTaskInfo -TaskName AmneziaRuSplit
+  Get-Content "$env:ProgramData\amnezia-ru-split\amnezia-ru-direct.log" -Tail 50
+  ```
+
+- Third-party firewalls/VPN clients that install their own WFP filters may
+  interfere; the log will show `FwpmFilterAdd0 failed: 0x...` in that case.

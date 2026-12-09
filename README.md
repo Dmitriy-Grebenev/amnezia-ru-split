@@ -3,8 +3,9 @@
 [![CI](https://github.com/Dmitriy-Grebenev/amnezia-ru-split/actions/workflows/ci.yml/badge.svg)](https://github.com/Dmitriy-Grebenev/amnezia-ru-split/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Russian IPv4 subnets bypass your AmneziaWG VPN on Linux — everything else
-goes through the VPN.** No more routing Russian sites through a foreign server.
+**Russian IPv4 subnets bypass your AmneziaWG VPN on Linux and Windows —
+everything else goes through the VPN.** No more routing Russian sites through a
+foreign server.
 
 [Русская версия](README.ru.md)
 
@@ -30,7 +31,7 @@ It does **not** touch your Amnezia config or VPN keys.
 | Platform | Status |
 | --- | --- |
 | Linux (systemd + nftables + AmneziaWG, interface `amn0`) | ✅ |
-| Windows (AmneziaWG) | 🚧 planned — see [`windows/README.md`](windows/README.md) |
+| Windows 10/11 (PowerShell 5.1 + WFP + AmneziaWG) | ✅ — see [`windows/README.md`](windows/README.md) |
 | Android | ⏳ later |
 
 ## How it works
@@ -47,14 +48,24 @@ It does **not** touch your Amnezia config or VPN keys.
    `1.1.1.1`/`1.0.0.1`. A backup is kept as
    `/etc/resolv.conf.amnezia-ru-split.bak`.
 
+On Windows the same idea is implemented differently: routes are added with
+Amnezia's exclusion metric (`24178` / `0x5E72`, protocol `NetMgmt`), the
+kill-switch is bypassed with permits in a dedicated high-weight WFP sublayer
+(Windows Firewall rules are not enough), DNS is switched to
+`1.1.1.1`/`1.0.0.1` only when it is broken, and a `SYSTEM` scheduled task
+re-applies everything every 15 seconds. See [`windows/README.md`](windows/README.md)
+for details.
+
 ## Requirements
 
-- Linux with **systemd** and **nftables**;
-- AmneziaVPN connected over **AmneziaWG** (interface `amn0`);
-- root (`sudo`).
+- Linux with **systemd** and **nftables**, or Windows 10/11 with Windows
+  PowerShell 5.1;
+- AmneziaVPN connected over **AmneziaWG** (interface `amn0` on Linux, the
+  `AmneziaVPN`/Wintun adapter on Windows);
+- Administrator / root.
 
-OpenVPN / plain WireGuard use a different interface name and are not supported
-by this installer as-is.
+OpenVPN / plain WireGuard use different interface names and adapters and are
+not detected by this installer as-is.
 
 ## Install
 
@@ -66,12 +77,34 @@ sudo ./install.sh
 
 If `data/ru_cidrs.txt` is missing, the installer downloads the current list.
 
+### Windows
+
+In an **elevated** PowerShell:
+
+```powershell
+git clone https://github.com/Dmitriy-Grebenev/amnezia-ru-split.git
+cd amnezia-ru-split
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
+```
+
+The installer copies the scripts to Program Files, stores the list and state in
+ProgramData, registers the `AmneziaRuSplit` scheduled task (SYSTEM, at startup)
+and applies the split. Full details: [`windows/README.md`](windows/README.md).
+
 ### Verify
 
 ```bash
 ip route get 5.255.255.242   # ya.ru  -> via <gateway> (direct), not amn0
 ip route get 1.1.1.1         #        -> dev amn0 (through VPN)
 curl -s ifconfig.me          # VPN exit IP
+```
+
+On Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Verify
+Find-NetRoute -RemoteIPAddress 5.255.255.242 | Select-Object -First 1
+Find-NetRoute -RemoteIPAddress 1.1.1.1       | Select-Object -First 1
 ```
 
 ## Update the subnet list
@@ -81,6 +114,9 @@ curl -s ifconfig.me          # VPN exit IP
 sudo ./install.sh
 ```
 
+On Windows, run the same tools from git bash/WSL and re-run
+`windows\install.ps1`.
+
 ## Uninstall
 
 ```bash
@@ -88,6 +124,12 @@ sudo ./install.sh --uninstall
 ```
 
 Kernel routes already added disappear after a reconnect/reboot.
+
+On Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Uninstall
+```
 
 ## Limitations
 
@@ -100,15 +142,18 @@ Kernel routes already added disappear after a reconnect/reboot.
 - The firewall part looks for an `*allowNets` chain in the `ip filter` table.
   If a future Amnezia version renames it, routes keep working but direct traffic
   may be blocked again — update the chain pattern in
-  `scripts/amnezia-ru-direct.sh`.
+  `scripts/amnezia-ru-direct.sh`. On Windows the kill-switch is bypassed through
+  a dedicated WFP sublayer; if Amnezia starts using an even higher weight, bump
+  `SubLayerWeight` in `windows/AmneziaRuSplit.psm1`.
 - If Amnezia cannot configure DNS (e.g. `systemd-resolved` is not running), the
-  helper may rewrite `/etc/resolv.conf` to `1.1.1.1`/`1.0.0.1`. A backup is kept.
+  Linux helper may rewrite `/etc/resolv.conf` to `1.1.1.1`/`1.0.0.1`. A backup
+  is kept. The Windows helper changes the physical adapter's DNS servers and
+  restores them on uninstall.
 - The subnet list covers **IPv4** only.
 
 ## Contributing
 
-Issues and PRs are welcome. Windows support is the next milestone — see
-[`windows/README.md`](windows/README.md).
+Issues and PRs are welcome. Android support is the next milestone.
 
 ## License
 
