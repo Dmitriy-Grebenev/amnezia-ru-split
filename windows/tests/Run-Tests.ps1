@@ -267,7 +267,7 @@ try {
                     Start = [uint64](ConvertTo-IPv4Number -Address '203.0.113.0')
                     End = [uint64](ConvertTo-IPv4Number -Address '203.0.113.255')
                 }
-                $applied = Invoke-FirewallApply -Ranges @($range) -Hash 'integration' -SublayerKey $testSubLayer -MarkerKey $testMarker -Force
+                $applied = Invoke-FirewallApply -Ranges @($range) -Hash 'integration' -SublayerKey $testSubLayer -MarkerKey $testMarker -Force -OwnOnly
                 $count = Get-FirewallFilterCount -SublayerKey $testSubLayer
                 $marker = Test-FirewallMarker -MarkerKey $testMarker
                 $cleaned = Invoke-FirewallCleanup -SublayerKey $testSubLayer

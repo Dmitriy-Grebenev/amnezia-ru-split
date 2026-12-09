@@ -66,17 +66,29 @@ split routes show up in `route print` as `NetMgmt` with metric `24178`.
 
 2. **Kill-switch.** Amnezia's Windows kill-switch is implemented with the
    Windows Filtering Platform (WFP), not Windows Firewall, so firewall rules do
-   not help. The helper creates its own WFP sublayer (`Amnezia RU Split`,
-   weight `0xFFFF`, the maximum) and adds terminating `PERMIT` filters at weight
-   `15` for:
+   not help. The helper adds terminating `PERMIT` filters at weight `15` for:
 
    - `ALE_AUTH_CONNECT_V4` (outbound connections);
    - `ALE_AUTH_RECV_ACCEPT_V4` (inbound connections).
 
+   Windows user-mode code cannot create a sublayer heavier than `0xFFE7`
+   (`0xFFE8`–`0xFFFF` are reserved for kernel-mode components), while Amnezia's
+   driver creates its `Amnezia-SplitTunnel-Sublayer` at `0xFFFF`. A separate
+   sublayer would therefore be evaluated after Amnezia's `Block Internet`
+   filter and never reached. The helper detects Amnezia's sublayer by name and
+   installs its permits **into that sublayer**, where weight `15` wins over
+   Amnezia's block filters (weights `0`/`7`). If the kill-switch is off and
+   Amnezia's sublayer does not exist, it falls back to its own sublayer
+   (`Amnezia RU Split`, weight `0xFFE7`).
+
    Adjacent CIDRs are merged into ranges first (8698 prefixes → 7433 ranges),
    so one filter covers a whole range instead of one filter per prefix. Filters
-   are installed inside WFP transactions in batches. A marker filter is used to
-   skip rebuilding when the CIDR list and DNS servers did not change.
+   are installed inside WFP transactions in batches. A marker filter (checked in
+   the active sublayer) is used to skip rebuilding when nothing changed; when
+   Amnezia reconnects and recreates its sublayer, the marker disappears and the
+   helper rebuilds automatically. All filters are named `AmneziaRU-Split *`, so
+   cleanup can remove them from either sublayer without touching Amnezia's own
+   filters.
 
 3. **DNS fallback.** Amnezia's kill-switch may allow only the VPN DNS. If name
    resolution fails but `1.1.1.1` answers, the helper points the physical
@@ -163,9 +175,10 @@ needs an elevated prompt.
   the next tick, not instantly.
 - The first apply takes roughly 30–60 s (thousands of routes and filters).
   Later runs are cheap and only fix diffs.
-- The kill-switch part relies on WFP weights. If a future Amnezia version uses
-  an even higher sublayer weight, bump `SubLayerWeight` in
-  `windows/AmneziaRuSplit.psm1`.
+- The kill-switch part looks for Amnezia's `Amnezia-SplitTunnel-Sublayer` by
+  display name. If a future Amnezia version renames it, the helper falls back to
+  its own sublayer and direct traffic may be blocked again — update
+  `FindAmneziaSubLayer` in `windows/AmneziaRuSplit.psm1`.
 - If `-Verify` reports missing routes while the VPN is connected, check the log
   and the task state:
 

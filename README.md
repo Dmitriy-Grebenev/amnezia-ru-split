@@ -142,9 +142,10 @@ powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Uninstall
 - The firewall part looks for an `*allowNets` chain in the `ip filter` table.
   If a future Amnezia version renames it, routes keep working but direct traffic
   may be blocked again — update the chain pattern in
-  `scripts/amnezia-ru-direct.sh`. On Windows the kill-switch is bypassed through
-  a dedicated WFP sublayer; if Amnezia starts using an even higher weight, bump
-  `SubLayerWeight` in `windows/AmneziaRuSplit.psm1`.
+  `scripts/amnezia-ru-direct.sh`. On Windows the kill-switch is bypassed by
+  installing permit filters into Amnezia's own WFP sublayer; if a future Amnezia
+  version renames it, update `FindAmneziaSubLayer` in
+  `windows/AmneziaRuSplit.psm1`.
 - If Amnezia cannot configure DNS (e.g. `systemd-resolved` is not running), the
   Linux helper may rewrite `/etc/resolv.conf` to `1.1.1.1`/`1.0.0.1`. A backup
   is kept. The Windows helper changes the physical adapter's DNS servers and

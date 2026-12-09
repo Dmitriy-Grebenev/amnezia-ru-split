@@ -8,11 +8,17 @@
   `NetMgmt`) so Amnezia's route monitor leaves them alone.
 - Windows kill-switch bypass through a dedicated WFP sublayer (weight `0xFFFF`,
   terminating permits at weight `15`) for ALE connect and receive/accept layers.
+- Windows kill-switch permits are installed into Amnezia's own
+  `Amnezia-SplitTunnel-Sublayer`: user-mode sublayers are capped at `0xFFE7`,
+  so a separate sublayer would always lose to Amnezia's `0xFFFF` kill-switch.
+  The helper falls back to its own sublayer when Amnezia's is absent.
 - CIDRs are merged into ranges and installed in WFP transactions.
 - DNS fallback for Windows: point the physical adapter at `1.1.1.1`/`1.0.0.1`
   when resolution is broken; restore the original servers on uninstall.
 - `windows/tests/Run-Tests.ps1`: unit tests plus opt-in route/WFP integration
   tests using `203.0.113.0/24`.
+- Windows watcher performance: native route-table snapshots, a cached CIDR list
+  and a CIM-free fast path (no `Get-NetIPConfiguration` on every tick).
 - CI: PowerShell parser check and Windows unit tests.
 
 ## 0.1.0 — 2026-12-08

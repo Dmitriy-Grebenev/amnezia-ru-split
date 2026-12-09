@@ -141,9 +141,10 @@ powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Uninstall
 - Firewall-часть ищет цепочку `*allowNets` в таблице `ip filter`. Если будущая
   версия Amnezia переименует её, маршруты продолжат работать, но прямой трафик
   снова может блокироваться — тогда обнови шаблон имени в
-  `scripts/amnezia-ru-direct.sh`. На Windows kill-switch обходится через
-  отдельный WFP-слой; если Amnezia начнёт использовать ещё больший вес,
-  увеличь `SubLayerWeight` в `windows/AmneziaRuSplit.psm1`.
+  `scripts/amnezia-ru-direct.sh`. На Windows kill-switch обходится установкой
+  permit-фильтров в собственный WFP-слой Amnezia; если будущая версия Amnezia
+  переименует его, обнови `FindAmneziaSubLayer` в
+  `windows/AmneziaRuSplit.psm1`.
 - Если Amnezia не может настроить DNS (например, не запущен `systemd-resolved`),
   Linux-helper может переписать `/etc/resolv.conf` на `1.1.1.1`/`1.0.0.1`.
   Бэкап сохраняется. Windows-helper меняет DNS-серверы физического адаптера и

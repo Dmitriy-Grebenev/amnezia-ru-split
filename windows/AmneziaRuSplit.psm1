@@ -17,6 +17,7 @@ $script:WfpSubLayerKey = '6f9a2f6e-2d5a-4f3c-9d1b-7a1f5e8c4b21'
 $script:WfpMarkerKey   = '6f9a2f6e-2d5a-4f3c-9d1b-7a1f5e8c4b22'
 $script:CidrUrl = 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt'
 $script:TaskName = 'AmneziaRuSplit'
+$script:CidrCache = @{}
 
 $script:NativeSource = @'
 using System;
@@ -33,6 +34,9 @@ namespace AmneziaRuSplit
         public int Filters;
         public int Ranges;
         public bool Inbound;
+        public string TargetKey;
+        public string TargetName;
+        public bool UsedAmnezia;
     }
 
     public static class Native
@@ -46,9 +50,16 @@ namespace AmneziaRuSplit
         private const uint FWP_MATCH_EQUAL = 0;
         private const uint FWP_MATCH_RANGE = 5;
         private const uint FWP_RANGE_TYPE  = 0x102;
-        private const ushort SubLayerWeight = 0xffff;
+        // User-mode WFP clamps sublayer weights to 0xFFE7. 0xFFE8..0xFFFF are
+        // reserved for kernel-mode components (Amnezia's driver uses 0xFFFF),
+        // so our own fallback sublayer can never outrank Amnezia's kill-switch.
+        // When Amnezia's split-tunnel sublayer exists we install the permits
+        // into that sublayer instead (see FindAmneziaSubLayer).
+        private const ushort SubLayerWeight = 0xffe7;
         private const byte PermitWeight     = 15;
         private const byte MarkerWeight     = 1;
+        private const string FilterNamePrefix = "AmneziaRU-Split";
+        private const string OwnSubLayerName  = "Amnezia RU Split";
 
         private const uint FWP_E_FILTER_NOT_FOUND   = 0x80320003;
         private const uint FWP_E_SUBLAYER_NOT_FOUND = 0x80320007;
@@ -191,6 +202,12 @@ namespace AmneziaRuSplit
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmSubLayerGetByKey0(IntPtr engineHandle, ref Guid key, out IntPtr subLayer);
         [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerCreateEnumHandle0(IntPtr engineHandle, IntPtr enumTemplate, out IntPtr enumHandle);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerEnum0(IntPtr engineHandle, IntPtr enumHandle, uint numEntriesRequested, out IntPtr entries, out uint numEntriesReturned);
+        [DllImport("fwpuclnt.dll")]
+        private static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engineHandle, IntPtr enumHandle);
+        [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmFilterAdd0(IntPtr engineHandle, ref FWPM_FILTER0 filter, IntPtr sd, out ulong id);
         [DllImport("fwpuclnt.dll")]
         private static extern uint FwpmFilterDeleteByKey0(IntPtr engineHandle, ref Guid key);
@@ -213,6 +230,10 @@ namespace AmneziaRuSplit
         private static extern uint CreateIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
         [DllImport("iphlpapi.dll")]
         private static extern uint DeleteIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
+        [DllImport("iphlpapi.dll")]
+        private static extern uint GetIpForwardTable2(uint family, out IntPtr table);
+        [DllImport("iphlpapi.dll")]
+        private static extern void FreeMibTable(IntPtr table);
 
         private static Exception WfpError(string what, uint hr)
         {
@@ -356,10 +377,89 @@ namespace AmneziaRuSplit
             }
         }
 
-        private static int CleanupInternal(IntPtr engine, Guid subLayerKey)
+        private static string ReadStringAt(IntPtr p, int offset)
         {
-            if (!SubLayerExistsInternal(engine, subLayerKey)) return 0;
+            IntPtr s = Marshal.ReadIntPtr(p, offset);
+            return s == IntPtr.Zero ? null : Marshal.PtrToStringUni(s);
+        }
 
+        private static bool IsOurFilterName(string name)
+        {
+            return name != null && name.StartsWith(FilterNamePrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // True when the filter exists and lives in the given sublayer.
+        private static bool FilterExistsInSubLayer(IntPtr engine, Guid filterKey, Guid subLayerKey)
+        {
+            IntPtr p;
+            uint hr = FwpmFilterGetByKey0(engine, ref filterKey, out p);
+            if (hr != 0)
+            {
+                if (hr == FWP_E_FILTER_NOT_FOUND) return false;
+                throw WfpError("FwpmFilterGetByKey0", hr);
+            }
+            try
+            {
+                Guid sl = (Guid)Marshal.PtrToStructure(IntPtr.Add(p, 80), typeof(Guid));
+                return sl == subLayerKey;
+            }
+            finally
+            {
+                FwpmFreeMemory0(ref p);
+            }
+        }
+
+        // Amnezia's Windows kill-switch lives in a sublayer created by its
+        // driver with weight 0xFFFF, which user-mode callers cannot reach.
+        // Returns that sublayer (preferring the non-DNS one) or null.
+        private static Guid? FindAmneziaSubLayer(IntPtr engine)
+        {
+            IntPtr enumHandle;
+            uint hr = FwpmSubLayerCreateEnumHandle0(engine, IntPtr.Zero, out enumHandle);
+            if (hr != 0) return null;
+
+            Guid? best = null;
+            ushort bestWeight = 0;
+            try
+            {
+                while (true)
+                {
+                    IntPtr entries;
+                    uint count;
+                    hr = FwpmSubLayerEnum0(engine, enumHandle, 100, out entries, out count);
+                    if (hr != 0) break;
+                    if (count == 0)
+                    {
+                        FwpmFreeMemory0(ref entries);
+                        break;
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr sp = Marshal.ReadIntPtr(entries, i * IntPtr.Size);
+                        string name = ReadStringAt(sp, 16);
+                        if (string.IsNullOrEmpty(name)) continue;
+                        if (name.IndexOf("Amnezia", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (name.IndexOf("DNS", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        ushort weight = (ushort)Marshal.ReadInt16(sp, 64);
+                        Guid key = (Guid)Marshal.PtrToStructure(sp, typeof(Guid));
+                        if (best == null || weight > bestWeight)
+                        {
+                            best = key;
+                            bestWeight = weight;
+                        }
+                    }
+                    FwpmFreeMemory0(ref entries);
+                }
+            }
+            finally
+            {
+                FwpmSubLayerDestroyEnumHandle0(engine, enumHandle);
+            }
+            return best;
+        }
+
+        private static List<Guid> FindOurFilterKeys(IntPtr engine)
+        {
             List<Guid> keys = new List<Guid>();
             IntPtr enumHandle;
             uint hr = FwpmFilterCreateEnumHandle0(engine, IntPtr.Zero, out enumHandle);
@@ -380,9 +480,10 @@ namespace AmneziaRuSplit
                     for (int i = 0; i < count; i++)
                     {
                         IntPtr fp = Marshal.ReadIntPtr(entries, i * IntPtr.Size);
-                        Guid key = (Guid)Marshal.PtrToStructure(fp, typeof(Guid));
-                        Guid sl = (Guid)Marshal.PtrToStructure(IntPtr.Add(fp, 80), typeof(Guid));
-                        if (sl == subLayerKey) keys.Add(key);
+                        if (IsOurFilterName(ReadStringAt(fp, 16)))
+                        {
+                            keys.Add((Guid)Marshal.PtrToStructure(fp, typeof(Guid)));
+                        }
                     }
                     FwpmFreeMemory0(ref entries);
                 }
@@ -391,9 +492,15 @@ namespace AmneziaRuSplit
             {
                 FwpmFilterDestroyEnumHandle0(engine, enumHandle);
             }
+            return keys;
+        }
+
+        private static int CleanupInternal(IntPtr engine, Guid ownSubLayerKey)
+        {
+            List<Guid> keys = FindOurFilterKeys(engine);
 
             int inBatch = 0;
-            hr = FwpmTransactionBegin0(engine, 0);
+            uint hr = FwpmTransactionBegin0(engine, 0);
             if (hr != 0) throw WfpError("FwpmTransactionBegin0", hr);
             try
             {
@@ -421,13 +528,14 @@ namespace AmneziaRuSplit
                 throw;
             }
 
-            uint sr = FwpmSubLayerDeleteByKey0(engine, ref subLayerKey);
+            // Never delete Amnezia's sublayer: only our own fallback one.
+            uint sr = FwpmSubLayerDeleteByKey0(engine, ref ownSubLayerKey);
             if (sr != 0 && sr != FWP_E_SUBLAYER_NOT_FOUND) throw WfpError("FwpmSubLayerDeleteByKey0", sr);
             return keys.Count;
         }
 
-        public static WfpApplyResult Apply(Guid subLayerKey, Guid markerKey, uint[] lows, uint[] highs,
-                                           uint[] dnsAddresses, bool includeInbound, bool force)
+        public static WfpApplyResult Apply(Guid ownSubLayerKey, Guid markerKey, uint[] lows, uint[] highs,
+                                           uint[] dnsAddresses, bool includeInbound, bool force, bool ownOnly)
         {
             if (lows == null || highs == null || lows.Length != highs.Length)
                 throw new ArgumentException("low/high range arrays must be non-null and equal length");
@@ -438,14 +546,35 @@ namespace AmneziaRuSplit
             result.Inbound = includeInbound;
             try
             {
-                if (!force && FilterExistsInternal(engine, markerKey))
+                Guid? amnezia = ownOnly ? (Guid?)null : FindAmneziaSubLayer(engine);
+                bool usedAmnezia = amnezia.HasValue;
+                Guid target = usedAmnezia ? amnezia.Value : ownSubLayerKey;
+                result.UsedAmnezia = usedAmnezia;
+                result.TargetKey = target.ToString("D");
+                result.TargetName = usedAmnezia ? "Amnezia-SplitTunnel-Sublayer" : OwnSubLayerName;
+
+                if (!force && FilterExistsInSubLayer(engine, markerKey, target))
                 {
                     result.Skipped = true;
                     return result;
                 }
 
-                CleanupInternal(engine, subLayerKey);
-                EnsureSubLayer(engine, subLayerKey, "Amnezia RU Split");
+                CleanupInternal(engine, ownSubLayerKey);
+
+                // Amnezia may have torn down its sublayer between enumeration
+                // and cleanup. Fall back to our own sublayer in that case.
+                if (usedAmnezia && !SubLayerExistsInternal(engine, target))
+                {
+                    usedAmnezia = false;
+                    target = ownSubLayerKey;
+                    result.UsedAmnezia = false;
+                    result.TargetKey = target.ToString("D");
+                    result.TargetName = OwnSubLayerName;
+                }
+                if (!usedAmnezia)
+                {
+                    EnsureSubLayer(engine, ownSubLayerKey, OwnSubLayerName);
+                }
 
                 int filters = 0;
                 int inBatch = 0;
@@ -461,12 +590,12 @@ namespace AmneziaRuSplit
                         range.valueHigh.type = FWP_UINT32;
                         range.valueHigh.uint32 = highs[i];
 
-                        AddPermitFilter(engine, LayerConnectV4, subLayerKey, Guid.Empty, PermitWeight, range);
+                        AddPermitFilter(engine, LayerConnectV4, target, Guid.Empty, PermitWeight, range);
                         filters++;
                         inBatch++;
                         if (includeInbound)
                         {
-                            AddPermitFilter(engine, LayerRecvAcceptV4, subLayerKey, Guid.Empty, PermitWeight, range);
+                            AddPermitFilter(engine, LayerRecvAcceptV4, target, Guid.Empty, PermitWeight, range);
                             filters++;
                             inBatch++;
                         }
@@ -484,7 +613,7 @@ namespace AmneziaRuSplit
                     {
                         foreach (uint address in dnsAddresses)
                         {
-                            AddDnsFilter(engine, subLayerKey, address, 53, PermitWeight);
+                            AddDnsFilter(engine, target, address, 53, PermitWeight);
                             filters++;
                             inBatch++;
                             if (inBatch >= 250)
@@ -503,7 +632,7 @@ namespace AmneziaRuSplit
                     marker.valueLow.uint32 = 0;
                     marker.valueHigh.type = FWP_UINT32;
                     marker.valueHigh.uint32 = 0;
-                    AddPermitFilter(engine, LayerConnectV4, subLayerKey, markerKey, MarkerWeight, marker);
+                    AddPermitFilter(engine, LayerConnectV4, target, markerKey, MarkerWeight, marker);
                     filters++;
 
                     hr = FwpmTransactionCommit0(engine);
@@ -520,7 +649,7 @@ namespace AmneziaRuSplit
             }
             catch
             {
-                try { CleanupInternal(engine, subLayerKey); } catch { }
+                try { CleanupInternal(engine, ownSubLayerKey); } catch { }
                 throw;
             }
             finally
@@ -529,12 +658,12 @@ namespace AmneziaRuSplit
             }
         }
 
-        public static int Cleanup(Guid subLayerKey)
+        public static int Cleanup(Guid ownSubLayerKey)
         {
             IntPtr engine = OpenEngine();
             try
             {
-                return CleanupInternal(engine, subLayerKey);
+                return CleanupInternal(engine, ownSubLayerKey);
             }
             finally
             {
@@ -568,39 +697,26 @@ namespace AmneziaRuSplit
             }
         }
 
-        public static int CountFilters(Guid subLayerKey)
+        public static int CountFilters(Guid ownSubLayerKey)
         {
             IntPtr engine = OpenEngine();
             try
             {
-                if (!SubLayerExistsInternal(engine, subLayerKey)) return 0;
-                int count = 0;
-                IntPtr enumHandle;
-                uint hr = FwpmFilterCreateEnumHandle0(engine, IntPtr.Zero, out enumHandle);
-                if (hr != 0) throw WfpError("FwpmFilterCreateEnumHandle0", hr);
-                try
-                {
-                    while (true)
-                    {
-                        IntPtr entries;
-                        uint n;
-                        hr = FwpmFilterEnum0(engine, enumHandle, 200, out entries, out n);
-                        if (hr != 0) throw WfpError("FwpmFilterEnum0", hr);
-                        if (n == 0) { FwpmFreeMemory0(ref entries); break; }
-                        for (int i = 0; i < n; i++)
-                        {
-                            IntPtr fp = Marshal.ReadIntPtr(entries, i * IntPtr.Size);
-                            Guid sl = (Guid)Marshal.PtrToStructure(IntPtr.Add(fp, 80), typeof(Guid));
-                            if (sl == subLayerKey) count++;
-                        }
-                        FwpmFreeMemory0(ref entries);
-                    }
-                }
-                finally
-                {
-                    FwpmFilterDestroyEnumHandle0(engine, enumHandle);
-                }
-                return count;
+                return FindOurFilterKeys(engine).Count;
+            }
+            finally
+            {
+                FwpmEngineClose0(engine);
+            }
+        }
+
+        public static string FindAmneziaSubLayerKey()
+        {
+            IntPtr engine = OpenEngine();
+            try
+            {
+                Guid? key = FindAmneziaSubLayer(engine);
+                return key.HasValue ? key.Value.ToString("D") : null;
             }
             finally
             {
@@ -658,6 +774,84 @@ namespace AmneziaRuSplit
             finally
             {
                 FwpmEngineClose0(engine);
+            }
+        }
+
+        private static string FormatPrefix(IntPtr row, int addrOffset, int length)
+        {
+            return string.Format("{0}.{1}.{2}.{3}/{4}",
+                Marshal.ReadByte(row, addrOffset),
+                Marshal.ReadByte(row, addrOffset + 1),
+                Marshal.ReadByte(row, addrOffset + 2),
+                Marshal.ReadByte(row, addrOffset + 3),
+                length);
+        }
+
+        // Fast, CIM-free inventory of default-like routes (prefix /0 or /1).
+        // Format: "interfaceIndex|nextHop|metric|prefix".
+        public static string[] GetDefaultRoutes()
+        {
+            IntPtr table;
+            uint hr = GetIpForwardTable2(2, out table);
+            if (hr != 0) throw new InvalidOperationException("GetIpForwardTable2 failed: " + hr);
+            try
+            {
+                uint count = (uint)Marshal.ReadInt32(table);
+                IntPtr row = IntPtr.Add(table, 8);
+                List<string> rows = new List<string>();
+                for (uint i = 0; i < count; i++, row = IntPtr.Add(row, 104))
+                {
+                    if (Marshal.ReadByte(row, 12) != 2) continue;
+                    int length = Marshal.ReadByte(row, 40);
+                    if (length > 1) continue;
+                    uint ifIndex = (uint)Marshal.ReadInt32(row, 8);
+                    uint metric = (uint)Marshal.ReadInt32(row, 84);
+                    string prefix = FormatPrefix(row, 16, length);
+                    string nextHop = string.Format("{0}.{1}.{2}.{3}",
+                        Marshal.ReadByte(row, 48), Marshal.ReadByte(row, 49),
+                        Marshal.ReadByte(row, 50), Marshal.ReadByte(row, 51));
+                    rows.Add(ifIndex + "|" + nextHop + "|" + metric + "|" + prefix);
+                }
+                return rows.ToArray();
+            }
+            finally
+            {
+                FreeMibTable(table);
+            }
+        }
+
+        // Counts our split routes (metric 24178, NETMGMT via the given
+        // interface and next hop) whose prefixes are in the supplied list.
+        // Much faster than Get-NetRoute + PowerShell loops.
+        public static int CountOurRoutes(string[] prefixes, uint interfaceIndex, string nextHop)
+        {
+            if (prefixes == null) return 0;
+            byte[] hop = System.Net.IPAddress.Parse(nextHop).GetAddressBytes();
+            HashSet<string> wanted = new HashSet<string>(prefixes, StringComparer.OrdinalIgnoreCase);
+            IntPtr table;
+            uint hr = GetIpForwardTable2(2, out table);
+            if (hr != 0) throw new InvalidOperationException("GetIpForwardTable2 failed: " + hr);
+            try
+            {
+                uint count = (uint)Marshal.ReadInt32(table);
+                IntPtr row = IntPtr.Add(table, 8);
+                int found = 0;
+                for (uint i = 0; i < count; i++, row = IntPtr.Add(row, 104))
+                {
+                    if (Marshal.ReadByte(row, 12) != 2) continue;
+                    if ((uint)Marshal.ReadInt32(row, 8) != interfaceIndex) continue;
+                    if ((uint)Marshal.ReadInt32(row, 84) != 24178) continue;
+                    if ((uint)Marshal.ReadInt32(row, 88) != 3) continue;
+                    if (Marshal.ReadByte(row, 48) != hop[0] || Marshal.ReadByte(row, 49) != hop[1] ||
+                        Marshal.ReadByte(row, 50) != hop[2] || Marshal.ReadByte(row, 51) != hop[3]) continue;
+                    int length = Marshal.ReadByte(row, 40);
+                    if (wanted.Contains(FormatPrefix(row, 16, length))) found++;
+                }
+                return found;
+            }
+            finally
+            {
+                FreeMibTable(table);
             }
         }
 
@@ -822,6 +1016,16 @@ function ConvertTo-NormalCidr {
 function Read-CidrList {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { throw "CIDR list not found: $Path" }
+
+    # The watcher calls this every tick; reuse the parsed list until the file
+    # changes (checking the file stamp is a few milliseconds).
+    $item = Get-Item -LiteralPath $Path
+    $stamp = '{0}|{1}' -f $item.LastWriteTimeUtc.Ticks, $item.Length
+    $key = $item.FullName
+    if ($script:CidrCache.ContainsKey($key) -and $script:CidrCache[$key].Stamp -eq $stamp) {
+        return $script:CidrCache[$key].Cidrs
+    }
+
     $result = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $lineNo = 0
@@ -837,7 +1041,10 @@ function Read-CidrList {
         if ($seen.Add($cidr)) { $result.Add($cidr) }
     }
     if ($result.Count -eq 0) { throw "CIDR list is empty: $Path" }
-    return $result.ToArray()
+
+    $cidrs = $result.ToArray()
+    $script:CidrCache[$key] = [pscustomobject]@{ Stamp = $stamp; Cidrs = $cidrs }
+    return $cidrs
 }
 
 function Get-CidrHash {
@@ -948,6 +1155,20 @@ function Get-InterfaceMetrics {
     return $metrics
 }
 
+function Get-DefaultRouteSummary {
+    Initialize-Native
+    foreach ($line in [AmneziaRuSplit.Native]::GetDefaultRoutes()) {
+        $parts = [string]$line -split '\|'
+        if ($parts.Count -ne 4) { continue }
+        [pscustomobject]@{
+            InterfaceIndex    = [int]$parts[0]
+            NextHop           = [string]$parts[1]
+            RouteMetric       = [int]$parts[2]
+            DestinationPrefix = [string]$parts[3]
+        }
+    }
+}
+
 function Get-PhysicalGateway {
     param(
         $Adapters,
@@ -1027,11 +1248,15 @@ function Get-RoutePlan {
         [uint32]$Metric = $script:RouteMetric,
         [AllowEmptyCollection()][string[]]$PreviousRoutes = @(),
         [string]$PreviousGateway,
-        [int]$PreviousInterfaceIndex = -1
+        [int]$PreviousInterfaceIndex = -1,
+        [switch]$SkipNormalize
     )
 
     $desired = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($p in $DesiredPrefixes) { [void]$desired.Add((ConvertTo-NormalCidr -Cidr $p)) }
+    foreach ($p in $DesiredPrefixes) {
+        $cidr = if ($SkipNormalize) { [string]$p } else { ConvertTo-NormalCidr -Cidr $p }
+        [void]$desired.Add($cidr)
+    }
 
     $byPrefix = @{}
     foreach ($route in $ExistingRoutes) {
@@ -1048,13 +1273,17 @@ function Get-RoutePlan {
     foreach ($prefix in $desired) {
         $matches = @()
         if ($byPrefix.ContainsKey($prefix)) { $matches = $byPrefix[$prefix].ToArray() }
-        $ours = @($matches | Where-Object {
-            ([string]$_.NextHop -eq $Gateway) -and
-            ([int]$_.InterfaceIndex -eq $InterfaceIndex) -and
-            ([uint32]$_.RouteMetric -eq $Metric) -and
-            ([string]$_.Protocol -eq 'NetMgmt')
-        })
-        if ($ours.Count -gt 0) {
+        $oursFound = $false
+        foreach ($route in $matches) {
+            if (([string]$route.NextHop -eq $Gateway) -and
+                ([int]$route.InterfaceIndex -eq $InterfaceIndex) -and
+                ([uint32]$route.RouteMetric -eq $Metric) -and
+                ([string]$route.Protocol -eq 'NetMgmt')) {
+                $oursFound = $true
+                break
+            }
+        }
+        if ($oursFound) {
             $present++
             continue
         }
@@ -1112,11 +1341,16 @@ function Invoke-RouteApply {
         [Parameter(Mandatory)][int]$InterfaceIndex,
         [AllowEmptyCollection()][string[]]$PreviousRoutes = @(),
         [string]$PreviousGateway,
-        [int]$PreviousInterfaceIndex = -1
+        [int]$PreviousInterfaceIndex = -1,
+        $ExistingRoutes
     )
     Initialize-Native
-    $existing = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-    $plan = Get-RoutePlan -DesiredPrefixes $Cidrs -ExistingRoutes $existing -Gateway $Gateway.Gateway -InterfaceIndex $InterfaceIndex -Metric $script:RouteMetric -PreviousRoutes $PreviousRoutes -PreviousGateway $PreviousGateway -PreviousInterfaceIndex $PreviousInterfaceIndex
+    if ($PSBoundParameters.ContainsKey('ExistingRoutes')) {
+        $existing = @($ExistingRoutes)
+    } else {
+        $existing = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    }
+    $plan = Get-RoutePlan -DesiredPrefixes $Cidrs -ExistingRoutes $existing -Gateway $Gateway.Gateway -InterfaceIndex $InterfaceIndex -Metric $script:RouteMetric -PreviousRoutes $PreviousRoutes -PreviousGateway $PreviousGateway -PreviousInterfaceIndex $PreviousInterfaceIndex -SkipNormalize
 
     $removed = 0
     foreach ($route in $plan.ToRemove) {
@@ -1153,7 +1387,9 @@ function Invoke-FirewallApply {
         [string]$MarkerKey = $script:WfpMarkerKey,
         [bool]$IncludeInbound = $true,
         [uint32[]]$DnsAddresses = @(),
-        [switch]$Force
+        [switch]$Force,
+        # Testing/verification: never install into Amnezia's own sublayer.
+        [switch]$OwnOnly
     )
     Initialize-Native
     $lows = New-Object 'System.Collections.Generic.List[uint32]'
@@ -1169,15 +1405,19 @@ function Invoke-FirewallApply {
         $highs.ToArray(),
         $DnsAddresses,
         $IncludeInbound,
-        [bool]$Force
+        [bool]$Force,
+        [bool]$OwnOnly
     )
     [pscustomobject]@{
-        Skipped = $result.Skipped
-        Filters = $result.Filters
-        Ranges  = $result.Ranges
-        Inbound = $result.Inbound
-        Changed = (-not $result.Skipped)
-        Hash    = $Hash
+        Skipped     = $result.Skipped
+        Filters     = if ($result.Skipped) { [AmneziaRuSplit.Native]::CountFilters([Guid]$SublayerKey) } else { $result.Filters }
+        Ranges      = $result.Ranges
+        Inbound     = $result.Inbound
+        Changed     = (-not $result.Skipped)
+        Hash        = $Hash
+        TargetKey   = $result.TargetKey
+        TargetName  = $result.TargetName
+        UsedAmnezia = $result.UsedAmnezia
     }
 }
 
@@ -1388,10 +1628,18 @@ function Invoke-RuSplitOnce {
     $hash = Get-CidrHash -Cidrs $cidrs
 
     $vpn = $null
+    $adapters = $null
+    $routeSummary = $null
+    $interfaceMetrics = $null
     if ($VpnInterfaceIndex -ge 0) {
         $vpn = [pscustomobject]@{ InterfaceIndex = $VpnInterfaceIndex; InterfaceAlias = 'override'; InterfaceDescription = 'override'; Score = 100 }
     } elseif (-not $Force) {
-        $vpn = Get-AmneziaVpn
+        Initialize-Native
+        $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)
+        $routeSummary = @(Get-DefaultRouteSummary)
+        $services = @(Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue)
+        $interfaceMetrics = Get-InterfaceMetrics
+        $vpn = Get-AmneziaVpn -Adapters $adapters -Routes $routeSummary -Services $services
     }
 
     if (-not $vpn -and -not $Force) {
@@ -1415,7 +1663,15 @@ function Invoke-RuSplitOnce {
             EffectiveMetric = 0
         }
     } else {
-        $physical = Get-PhysicalGateway
+        Initialize-Native
+        if ($null -eq $adapters) { $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue) }
+        if ($null -eq $routeSummary) { $routeSummary = @(Get-DefaultRouteSummary) }
+        if ($null -eq $interfaceMetrics) { $interfaceMetrics = Get-InterfaceMetrics }
+        $physical = Get-PhysicalGateway -Adapters $adapters -Routes $routeSummary -Configs @() -Metrics $interfaceMetrics
+        if (-not $physical) {
+            # Rare: no default route in the table, fall back to CIM configuration.
+            $physical = Get-PhysicalGateway -Adapters $adapters -Routes $routeSummary -Metrics $interfaceMetrics
+        }
     }
     if (-not $physical) {
         Write-RuSplitLog -Message 'No physical default gateway found; cannot install split routes.' -Level WARN -LogFile $LogFile
@@ -1431,7 +1687,25 @@ function Invoke-RuSplitOnce {
         $previousIndex = [int]$state.Physical.InterfaceIndex
     }
 
-    $routeResult = Invoke-RouteApply -Cidrs $cidrs -Gateway $physical -InterfaceIndex ([int]$physical.InterfaceIndex) -PreviousRoutes $previousRoutes -PreviousGateway $previousGateway -PreviousInterfaceIndex $previousIndex
+    $routeResult = $null
+    $fastRouteCheck = ($state.CidrHash -eq $hash) -and
+        $state.Physical -and
+        ([int]$state.Physical.InterfaceIndex -eq [int]$physical.InterfaceIndex) -and
+        ([string]$state.Physical.Gateway -eq [string]$physical.Gateway) -and
+        ($previousRoutes.Count -eq $cidrs.Count)
+    $presentCount = -1
+    if ($fastRouteCheck) {
+        $presentCount = [AmneziaRuSplit.Native]::CountOurRoutes([string[]]$cidrs, [uint32]$physical.InterfaceIndex, [string]$physical.Gateway)
+    }
+    if ($presentCount -eq $cidrs.Count) {
+        $routeResult = [pscustomobject]@{
+            Added = 0; Removed = 0; AlreadyPresent = $cidrs.Count
+            ToAdd = 0; ToRemove = 0; Errors = @(); HasChanges = $false
+        }
+    } else {
+        $existingRoutes = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+        $routeResult = Invoke-RouteApply -Cidrs $cidrs -Gateway $physical -InterfaceIndex ([int]$physical.InterfaceIndex) -PreviousRoutes $previousRoutes -PreviousGateway $previousGateway -PreviousInterfaceIndex $previousIndex -ExistingRoutes $existingRoutes
+    }
     if ($routeResult.Errors.Count -gt 0) {
         Write-RuSplitLog -Message ("Route errors: " + ($routeResult.Errors -join '; ')) -Level WARN -LogFile $LogFile
     }
@@ -1487,7 +1761,9 @@ function Invoke-RuSplitOnce {
                 Hash = $firewallHash
                 Filters = [int]$firewallResult.Filters
                 Ranges = $ranges.Count
-                SublayerKey = $SublayerKey
+                SublayerKey = $firewallResult.TargetKey
+                TargetName = $firewallResult.TargetName
+                UsedAmnezia = [bool]$firewallResult.UsedAmnezia
                 MarkerKey = $MarkerKey
                 IncludeInbound = $true
             }
@@ -1514,7 +1790,7 @@ function Invoke-RuSplitOnce {
         Write-RuSplitLog -Message ("Routes: {0} added, {1} removed, {2} already present (gateway {3})." -f $routeResult.Added, $routeResult.Removed, $routeResult.AlreadyPresent, $physical.Gateway) -LogFile $LogFile
     }
     if ($firewallResult.Changed) {
-        Write-RuSplitLog -Message ("Firewall: {0} WFP permits installed ({1} ranges)." -f $firewallResult.Filters, $firewallResult.Ranges) -LogFile $LogFile
+        Write-RuSplitLog -Message ("Firewall: {0} WFP permits installed into {1} ({2} ranges)." -f $firewallResult.Filters, $firewallResult.TargetName, $firewallResult.Ranges) -LogFile $LogFile
     }
     if ($dnsResult.Applied) {
         Write-RuSplitLog -Message 'DNS: switched the physical adapter to 1.1.1.1/1.0.0.1.' -LogFile $LogFile
@@ -1596,7 +1872,7 @@ function Test-RuSplitStatus {
 Export-ModuleMember -Function `
     Initialize-Native, Get-RuSplitPaths, Write-RuSplitLog, ConvertTo-IPv4Number, ConvertFrom-IPv4Number, `
     ConvertTo-NormalCidr, Read-CidrList, Get-CidrHash, Get-MergedIPv4Ranges, Test-IsVpnAdapter, `
-    Get-AmneziaVpn, Get-PhysicalGateway, Get-RoutePlan, Invoke-RouteApply, Invoke-FirewallApply, `
+    Get-AmneziaVpn, Get-PhysicalGateway, Get-DefaultRouteSummary, Get-RoutePlan, Invoke-RouteApply, Invoke-FirewallApply, `
     Invoke-FirewallCleanup, Get-FirewallFilterCount, Test-FirewallMarker, Read-RuSplitState, `
     Save-RuSplitState, Get-PhysicalDnsServers, Test-DnsResolution, Invoke-DnsFallback, `
     Invoke-RuSplitCleanup, Invoke-RuSplitOnce, Watch-RuSplit, Test-RuSplitStatus
