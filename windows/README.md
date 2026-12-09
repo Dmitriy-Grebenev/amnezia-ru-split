@@ -153,6 +153,13 @@ All heavy work runs in a background runspace, so the window stays responsive.
 The GUI is only a front end: it calls the same module and the scheduled task
 continues to keep the split applied after the window is closed.
 
+Closing the window hides it to the notification area. The tray menu has
+**Открыть**, **Включить разделение**, **Отключить разделение** and **Выход**;
+double-clicking the tray icon reopens the window. The global hotkey
+**Ctrl+Alt+R** toggles the split from any application (if another program
+already owns that combination, the GUI logs a warning and the tray menu still
+works).
+
 ## Helper CLI
 
 The installed helper can also be used directly (elevated):

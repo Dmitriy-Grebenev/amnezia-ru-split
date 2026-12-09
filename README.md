@@ -116,8 +116,9 @@ current VPN, route and WFP-filter status and has a single toggle button:
 - **Отключить разделение** — remove everything the tool added.
 
 The GUI asks for Administrator (UAC) on start, runs all work in the background
-and streams progress into the log pane. Closing the window only stops the GUI:
-the scheduled task keeps the split applied.
+and streams progress into the log pane. Closing the window hides it to the
+notification area; the tray menu can reopen it, enable or disable the split,
+and exit. **Ctrl+Alt+R** toggles from any application.
 
 The same installer also copies the CIDR list into AmneziaVPN's split-tunneling
 settings, so the addresses are **visible** in Amnezia under *Settings → Split
@@ -140,6 +141,15 @@ amnezia-ru-split-gui
 GUI dependencies: `python3` with `tkinter` (`sudo pacman -S tk` on
 Arch/Manjaro, `sudo apt install python3-tk` on Debian/Ubuntu) and Polkit
 (`pkexec`). The systemd timer works without the GUI.
+
+For a global keyboard shortcut, bind your desktop's custom shortcut to:
+
+```bash
+amnezia-ru-split-gui --toggle
+```
+
+`amnezia-ru-split-gui --status` prints the current state without opening a
+window.
 
 ### Verify
 

@@ -165,6 +165,38 @@ public class ModernButton : Button
 '@
 Add-Type -TypeDefinition $buttonSource -ReferencedAssemblies System.Windows.Forms, System.Drawing
 
+$hotkeySource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public static class HotKeyApi
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+}
+
+public class HotKeyForm : Form
+{
+    public const int WM_HOTKEY = 0x0312;
+    public event EventHandler HotKeyPressed;
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_HOTKEY)
+        {
+            EventHandler handler = HotKeyPressed;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+        base.WndProc(ref m);
+    }
+}
+'@
+Add-Type -TypeDefinition $hotkeySource -ReferencedAssemblies System.Windows.Forms
+
 function Get-MonoFontName {
     try {
         $families = (New-Object System.Drawing.Text.InstalledFontCollection).Families |
@@ -198,7 +230,7 @@ $c = @{
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 # ------------------------------------------------------------------ layout --
-$form = New-Object System.Windows.Forms.Form
+$form = New-Object HotKeyForm
 $form.Text = 'Amnezia RU Split'
 $form.ClientSize = New-Object System.Drawing.Size(860, 580)
 $form.MinimumSize = New-Object System.Drawing.Size(700, 460)
@@ -346,6 +378,32 @@ $script:Handle = $null
 $script:Snapshot = $null
 $script:StartedAt = $null
 $script:Spinner = 0
+$script:Exiting = $false
+$script:HotKeyRegistered = $false
+$script:MinimizedOnce = $false
+$script:HotKeyId = 0x5255
+
+# ------------------------------------------------------------------ tray ----
+$tray = New-Object System.Windows.Forms.NotifyIcon
+if ($form.Icon) {
+    $tray.Icon = $form.Icon
+} else {
+    $tray.Icon = [System.Drawing.SystemIcons]::Application
+}
+$tray.Text = 'Amnezia RU Split'
+$tray.Visible = $true
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$trayMenu.Font = New-Object System.Drawing.Font($mono, 9)
+$trayOpen = $trayMenu.Items.Add('Открыть')
+$trayStatusItem = $trayMenu.Items.Add('состояние: …')
+$trayStatusItem.Enabled = $false
+[void]$trayMenu.Items.Add('-')
+$trayApply = $trayMenu.Items.Add('Включить разделение')
+$trayDisable = $trayMenu.Items.Add('Отключить разделение')
+[void]$trayMenu.Items.Add('-')
+$trayExit = $trayMenu.Items.Add('Выход')
+$tray.ContextMenuStrip = $trayMenu
 
 function Add-Log {
     param(
@@ -402,6 +460,80 @@ function Update-StatusFromSnapshot {
         $statusLabel.Text = ('vpn: не подключён     маршруты: {0}/{1}     wfp: {2}' -f `
             $s.Routes, $s.Cidrs, $s.Filters)
     }
+
+    $applied = $s.VpnUp -and $s.Routes -gt 0
+    if ($trayStatusItem) {
+        if ($s.VpnUp) {
+            $trayStatusItem.Text = ('VPN: {0}  •  маршруты: {1}/{2}' -f $s.VpnAlias, $s.Routes, $s.Cidrs)
+            $tray.Text = ('Amnezia RU Split — VPN {0}, {1}/{2}' -f $s.VpnAlias, $s.Routes, $s.Cidrs)
+        } else {
+            $trayStatusItem.Text = 'VPN не подключён'
+            $tray.Text = 'Amnezia RU Split — VPN не подключён'
+        }
+        if ($tray.Text.Length -gt 63) { $tray.Text = $tray.Text.Substring(0, 63) }
+        $trayApply.Enabled = -not $script:Busy -and -not $applied -and [bool]$s.VpnUp
+        $trayDisable.Enabled = -not $script:Busy -and $applied
+    }
+}
+
+function Show-MainWindow {
+    if (-not $form.Visible) { $form.Show() }
+    if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+        $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    }
+    $form.Activate()
+}
+
+function Invoke-TrayAction {
+    param([string]$Action)
+    if ($script:Busy) {
+        Add-Log 'операция уже выполняется' $c.amber
+        return
+    }
+    if ($Action -eq 'apply' -and $script:Snapshot -and -not $script:Snapshot.VpnUp) {
+        Add-Log 'сначала подключитесь к серверу в amneziavpn' $c.amber
+        Show-MainWindow
+        return
+    }
+    if ($Action -eq 'apply') { Add-Log 'включение разделения из трея' $c.lilac -Bold }
+    else { Add-Log 'отключение разделения из трея' $c.lilac -Bold }
+    Start-Worker -Action $Action
+}
+
+function Invoke-HotKeyToggle {
+    if ($script:Busy) { return }
+    $s = $script:Snapshot
+    if (-not $s) {
+        Start-Worker -Action 'status'
+        return
+    }
+    if ($s.VpnUp -and $s.Routes -gt 0) {
+        Invoke-TrayAction -Action 'cleanup'
+    } else {
+        Invoke-TrayAction -Action 'apply'
+    }
+}
+
+function Exit-App {
+    if ($script:Busy) {
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            'Операция выполняется. Прервать и выйти?',
+            'Amnezia RU Split',
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        try { if ($script:Pipeline) { $script:Pipeline.Stop() } } catch { }
+    }
+    $script:Exiting = $true
+    try {
+        if ($script:HotKeyRegistered) {
+            [void][HotKeyApi]::UnregisterHotKey($form.Handle, $script:HotKeyId)
+        }
+    } catch { }
+    try { $timer.Stop() } catch { }
+    try { $tray.Visible = $false; $tray.Dispose() } catch { }
+    $form.Close()
+    [System.Windows.Forms.Application]::Exit()
 }
 
 # --------------------------------------------------------------- worker -----
@@ -462,6 +594,7 @@ function Start-Worker {
     if ($script:Busy) { return }
     $script:Busy = $true
     $script:StartedAt = Get-Date
+    if ($trayApply) { $trayApply.Enabled = $false; $trayDisable.Enabled = $false }
     $button.Enabled = $false
     $button.Text = 'ВЫПОЛНЯЕТСЯ…'
     $button.GradientStart = [System.Drawing.Color]::FromArgb(51, 65, 85)
@@ -541,6 +674,10 @@ $timer.Add_Tick({
                             'applied' {
                                 Add-Log ('готово: маршрутов {0}, wfp-фильтров {1}, шлюз {2}' -f `
                                     $message.Routes, $message.Filters, $message.Gateway) $c.green -Bold
+                                try {
+                                    $tray.ShowBalloonTip(2500, 'Amnezia RU Split',
+                                        'Разделение включено', [System.Windows.Forms.ToolTipIcon]::Info)
+                                } catch { }
                                 if ($message.AmneziaCount -gt 0) {
                                     if ($message.AmneziaSynced) {
                                         Add-Log ('в amneziavpn записано {0} адресов в раздельное туннелирование' -f $message.AmneziaCount) $c.teal
@@ -562,6 +699,10 @@ $timer.Add_Tick({
                         }
                     } else {
                         Add-Log 'разделение отключено, маршруты и фильтры удалены' $c.green -Bold
+                        try {
+                            $tray.ShowBalloonTip(2500, 'Amnezia RU Split',
+                                'Разделение отключено', [System.Windows.Forms.ToolTipIcon]::Info)
+                        } catch { }
                     }
                 }
                 'status' {
@@ -619,21 +760,30 @@ $button.Add_Click({
         }
     })
 
+$trayOpen.Add_Click({ Show-MainWindow })
+$trayApply.Add_Click({ Invoke-TrayAction -Action 'apply' })
+$trayDisable.Add_Click({ Invoke-TrayAction -Action 'cleanup' })
+$trayExit.Add_Click({ Exit-App })
+$tray.Add_DoubleClick({ Show-MainWindow })
+$form.Add_HotKeyPressed({ Invoke-HotKeyToggle })
+
 $form.Add_FormClosing({
         param($sender, $eventArgs)
-        if ($script:Busy) {
-            $answer = [System.Windows.Forms.MessageBox]::Show(
-                'Операция выполняется. Прервать и закрыть окно?',
-                'Amnezia RU Split',
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Warning)
-            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
-                $eventArgs.Cancel = $true
-                return
-            }
-            try { if ($script:Pipeline) { $script:Pipeline.Stop() } } catch { }
+        if ($script:Exiting) {
+            $timer.Stop()
+            return
         }
-        $timer.Stop()
+        # Closing the window keeps the app (and the hotkey) in the tray.
+        $eventArgs.Cancel = $true
+        $form.Hide()
+        if (-not $script:MinimizedOnce) {
+            try {
+                $tray.ShowBalloonTip(3000, 'Amnezia RU Split',
+                    'Окно свёрнуто в трей. Ctrl+Alt+R — включить/отключить разделение.',
+                    [System.Windows.Forms.ToolTipIcon]::Info)
+            } catch { }
+            $script:MinimizedOnce = $true
+        }
     })
 
 $form.Add_Shown({
@@ -644,8 +794,19 @@ $form.Add_Shown({
         Add-Log 'AMNEZIA RU SPLIT' $c.tealDim -Bold
         Add-Log ('модуль: ' + $modulePath) $c.dim
         Add-Log ('cidr:   ' + $cidrFile) $c.dim
+        try {
+            $script:HotKeyRegistered = [HotKeyApi]::RegisterHotKey(
+                $form.Handle, $script:HotKeyId, 0x0003, 0x52)  # Ctrl+Alt+R
+        } catch {
+            $script:HotKeyRegistered = $false
+        }
+        if ($script:HotKeyRegistered) {
+            Add-Log 'горячая клавиша: Ctrl+Alt+R' $c.dim
+        } else {
+            Add-Log 'не удалось занять Ctrl+Alt+R — используйте меню в трее' $c.amber
+        }
         Start-Worker -Action 'status'
     })
 
-[void]$form.ShowDialog()
+[System.Windows.Forms.Application]::Run($form)
 $form.Dispose()

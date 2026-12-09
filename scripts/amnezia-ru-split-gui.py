@@ -5,6 +5,11 @@ One window, one toggle button and a live process log. It is a thin front end
 for the systemd timer and amnezia-ru-direct.sh; privileged commands are run
 through pkexec (or directly when started as root).
 
+Command line:
+    amnezia-ru-split-gui            open the window
+    amnezia-ru-split-gui --toggle   enable/disable without the window
+    amnezia-ru-split-gui --status   print state
+
 Dependencies: python3 + tkinter (package "tk" on Arch/Manjaro,
 "python3-tk" on Debian/Ubuntu) and polkit's pkexec for the UAC-like prompt.
 """
@@ -73,6 +78,58 @@ def run_quiet(argv):
                               timeout=5)
     except Exception:
         return None
+
+
+def read_status():
+    vpn = os.path.exists(VPN_LINK)
+    timer = False
+    result = run_quiet(["systemctl", "is-active", "--quiet", TIMER])
+    if result is not None and result.returncode == 0:
+        timer = True
+    applied = os.path.exists(MARKER)
+    return {"vpn": vpn, "timer": timer, "applied": applied}
+
+
+def privileged_argv(command):
+    if os.geteuid() == 0:
+        return ["/bin/bash", "-c", command]
+    pkexec = shutil.which("pkexec")
+    if pkexec:
+        return [pkexec, "/bin/bash", "-c", command]
+    return None
+
+
+APPLY_COMMAND = (f"systemctl enable {TIMER}; systemctl start {TIMER}; "
+                 f"systemctl start {SERVICE}")
+DISABLE_COMMAND = (f"systemctl disable --now {TIMER}; "
+                   f"systemctl stop {SERVICE}; {HELPER} --cleanup")
+
+
+def cli_toggle():
+    if not os.path.exists(HELPER):
+        print("amnezia-ru-direct.sh is not installed; run sudo ./install.sh",
+              file=sys.stderr)
+        return 2
+    state = read_status()
+    command = DISABLE_COMMAND if state["timer"] else APPLY_COMMAND
+    action = "отключение" if state["timer"] else "включение"
+    argv = privileged_argv(command)
+    if argv is None:
+        print("pkexec not found; install polkit or run as root", file=sys.stderr)
+        return 2
+    print(f"{action} разделения…")
+    try:
+        return subprocess.run(argv, text=True).returncode
+    except Exception as exc:
+        print(f"failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def cli_status():
+    state = read_status()
+    print(f"vpn: {'up' if state['vpn'] else 'down'}")
+    print(f"timer: {'active' if state['timer'] else 'inactive'}")
+    print(f"routes: {'applied' if state['applied'] else 'not applied'}")
 
 
 class App:
@@ -183,17 +240,8 @@ class App:
         self.log.configure(state="disabled")
 
     # -------------------------------------------------------------- status --
-    def read_status(self):
-        vpn = os.path.exists(VPN_LINK)
-        timer = False
-        result = run_quiet(["systemctl", "is-active", "--quiet", TIMER])
-        if result is not None and result.returncode == 0:
-            timer = True
-        applied = os.path.exists(MARKER)
-        return {"vpn": vpn, "timer": timer, "applied": applied}
-
     def _refresh_status(self):
-        state = self.read_status()
+        state = read_status()
         vpn = "подключён" if state["vpn"] else "не подключён"
         if state["timer"]:
             if not state["vpn"]:
@@ -230,16 +278,8 @@ class App:
         self.root.after(3000, self._periodic_status)
 
     # -------------------------------------------------------------- action --
-    def _privileged_argv(self, command):
-        if os.geteuid() == 0:
-            return ["/bin/bash", "-c", command]
-        pkexec = shutil.which("pkexec")
-        if pkexec:
-            return [pkexec, "/bin/bash", "-c", command]
-        return None
-
     def _on_button(self):
-        state = self.read_status()
+        state = read_status()
         if state["timer"]:
             if not messagebox.askyesno(
                     TITLE,
@@ -255,7 +295,7 @@ class App:
                        f"systemctl start {SERVICE}")
             title = "включение разделения"
 
-        argv = self._privileged_argv(command)
+        argv = privileged_argv(command)
         if argv is None:
             messagebox.showerror(
                 TITLE,
@@ -312,13 +352,21 @@ class App:
 
 
 def main():
-    if not os.path.exists(HELPER):
-        # Still show the window with an explanation; do not exit silently.
-        pass
+    args = [a for a in sys.argv[1:] if a]
+    if "--toggle" in args:
+        return cli_toggle()
+    if "--status" in args:
+        cli_status()
+        return 0
+    if "-h" in args or "--help" in args:
+        print(__doc__)
+        return 0
+
     root = tk.Tk()
     App(root)
     root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
